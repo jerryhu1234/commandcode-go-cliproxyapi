@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CPA_SOURCE="${CPA_SOURCE:?set CPA_SOURCE to a CLIProxyAPI v7.3.15 source checkout}"
+CPA_SOURCE="${CPA_SOURCE:?set CPA_SOURCE to a CLIProxyAPI v8 source checkout}"
 GO_BIN="${GO_BIN:-go}"
 CPA_HOST_WORK="${CPA_HOST_WORK:-${TMPDIR:-/tmp}}"
 GO_WORK_ROOT="${GO_WORK_ROOT:-${TMPDIR:-/tmp}}"

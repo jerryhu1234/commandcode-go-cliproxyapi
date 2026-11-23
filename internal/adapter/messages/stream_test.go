@@ -273,6 +273,48 @@ func TestStreamOpenAIUsageDetailsUseTerminalInputSnapshot(t *testing.T) {
 	}
 }
 
+func TestStreamOpenAICacheCreationObjectFallback(t *testing.T) {
+	// The TTL-object-only usage shape (scalar absent) must still contribute
+	// cache-write tokens to the prompt total and the cc details bag.
+	sc := NewStreamConverter("openai")
+	events, _, eErr := feed(t, sc,
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"minimax\",\"usage\":{\"input_tokens\":538,\"cache_read_input_tokens\":0}}}\n\n",
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":410,\"output_tokens\":6,\"cache_read_input_tokens\":128,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":3}}}\n\n",
+	)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	frames := dataFrames(t, events)
+	usage := frames[len(frames)-1]["usage"].(map[string]any)
+	if usage["prompt_tokens"] != float64(543) || usage["completion_tokens"] != float64(6) {
+		t.Fatalf("usage = %v", usage)
+	}
+	details, ok := usage["prompt_tokens_details"].(map[string]any)
+	if !ok || details["cached_tokens"] != float64(128) || details["cache_creation_tokens"] != float64(5) {
+		t.Fatalf("prompt_tokens_details = %v", usage["prompt_tokens_details"])
+	}
+}
+
+func TestStreamOpenAIScalarCacheCreationWinsOverObject(t *testing.T) {
+	sc := NewStreamConverter("openai")
+	events, _, eErr := feed(t, sc,
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"minimax\",\"usage\":{\"input_tokens\":538,\"cache_read_input_tokens\":0}}}\n\n",
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":410,\"output_tokens\":6,\"cache_read_input_tokens\":128,\"cache_creation_input_tokens\":7,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":3}}}\n\n",
+	)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	frames := dataFrames(t, events)
+	usage := frames[len(frames)-1]["usage"].(map[string]any)
+	if usage["prompt_tokens"] != float64(545) {
+		t.Fatalf("usage = %v", usage)
+	}
+	details, ok := usage["prompt_tokens_details"].(map[string]any)
+	if !ok || details["cached_tokens"] != float64(128) || details["cache_creation_tokens"] != float64(7) {
+		t.Fatalf("prompt_tokens_details = %v", usage["prompt_tokens_details"])
+	}
+}
+
 func TestStreamOpenAIRoleFromFirstDelta(t *testing.T) {
 	sc := NewStreamConverter("openai")
 	events, _, eErr := feed(t, sc, "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n")

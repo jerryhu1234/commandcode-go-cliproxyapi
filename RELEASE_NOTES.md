@@ -1,5 +1,36 @@
 # Release Notes
 
+## Unreleased — CPA 8.1.1 alignment: cache-creation usage parity + dependency bump
+
+- Audited the plugin against CPA v8.1.1 (pluginabi/pluginapi and pluginhost
+  diffs between v8.0.67 and v8.1.1; the full host-bridge integration harness
+  now runs against the 8.1.1 source tree). Conclusion: the wire contract
+  (schema 6 pin) remains accepted, all host surfaces the plugin drives
+  (executor, auth, quota, management, host callbacks) are unchanged, and the
+  8.1.1 model-registry rework does not require plugin changes — static models
+  no longer register as model clients when AuthProvider is declared, but that
+  is the upstream-intended credential-bound availability model; per-auth
+  publication via `ModelsForAuth` is verified unchanged. Behavior note: models
+  are no longer listed in `/v1/models` before the first credential exists;
+  this matches 8.1.1's "availability remains credential-bound" design.
+- Usage parity with the CPA ≥8.1.1 usage parser:
+  - The Anthropic TTL object `usage.cache_creation`
+    (`ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`) is now parsed
+    on both the streaming and non-streaming Messages legs and fills in
+    cache-write tokens when the legacy `cache_creation_input_tokens` scalar is
+    absent — matching the host's `parseClaudeCacheCreationNode`. The scalar
+    stays authoritative when both are present.
+  - The Chat-Completions emit path no longer drops cache-write tokens:
+    `CCUsageFrom` now renders `prompt_tokens_details.cache_creation_tokens`
+    and the streaming/non-streaming cc legs pass `CacheWriteTokens` through,
+    so host usage records (which read that key) keep the cache-creation count
+    for cc-format clients.
+- `go.mod` bumped to `CLIProxyAPI/v8 v8.1.1`; the SDK packages now ride on
+  `github.com/MoeForge/moego` (added as an indirect dependency).
+- `tests/cpa_host_integration_harness.go.txt` ported to the v8 import paths
+  (it predated the CPA v8 SDK migration); `tests/cpa_host_integration.sh` now
+  documents `CLIProxyAPI v8` as the accepted `CPA_SOURCE`.
+
 ## Unreleased — Stream pipeline optimization and zero-output guard
 
 - Aligns upstream stream headers with the native OpenAI-compat executor
