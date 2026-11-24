@@ -31,16 +31,17 @@ func TestConvertMessagesStatusErrors(t *testing.T) {
 		t.Fatalf("status error leaks body: %q", eErr.Message)
 	}
 
-	// Long bodies are bounded to a redacted snippet, never echoed whole.
+	// Bounded-length bodies pass through whole (the tail carries the
+	// diagnostic); only the bound truncates.
 	_, eErr = ConvertNonStreamResponse("openai", 500, []byte(strings.Repeat("x", 200)))
-	if eErr == nil || !strings.HasSuffix(eErr.Message, "...") || len(eErr.Message) > 83 {
-		t.Fatalf("upstream body not bounded: %q", eErr.Message)
+	if eErr == nil || eErr.Message != strings.Repeat("x", 200) {
+		t.Fatalf("bounded upstream body not preserved: %q", eErr.Message)
 	}
 
 	// Redaction work is bounded: bodies beyond 4096 bytes are truncated
 	// before snippet extraction, so the message stays snippet-sized.
 	_, eErr = ConvertNonStreamResponse("openai", 500, []byte(strings.Repeat("x", 1<<20)))
-	if eErr == nil || len(eErr.Message) > 83 {
+	if eErr == nil || len(eErr.Message) > 4096 {
 		t.Fatalf("oversized upstream body not bounded: len = %d", len(eErr.Message))
 	}
 }

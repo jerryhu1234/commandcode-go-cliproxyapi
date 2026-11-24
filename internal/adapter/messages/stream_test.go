@@ -169,12 +169,10 @@ func TestStreamMalformedJSONRedactedSnippet(t *testing.T) {
 	if eErr == nil {
 		t.Fatal("want error")
 	}
-	// Shared RedactedSnippet truncates to 80 payload chars + "...".
-	if n := len(eErr.Message) - len("malformed SSE data JSON: "); n > 83 {
+	// Shared RedactedSnippet preserves the whole bounded-length payload
+	// (the tail carries the diagnostic); only >4 KiB input truncates.
+	if n := len(eErr.Message) - len("malformed SSE data JSON: "); n > 4096 {
 		t.Errorf("snippet too long: %d chars in %q", n, eErr.Message)
-	}
-	if !strings.HasSuffix(eErr.Message, "...") {
-		t.Errorf("snippet missing ellipsis: %q", eErr.Message)
 	}
 }
 

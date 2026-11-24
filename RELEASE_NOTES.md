@@ -31,6 +31,133 @@
   (it predated the CPA v8 SDK migration); `tests/cpa_host_integration.sh` now
   documents `CLIProxyAPI v8` as the accepted `CPA_SOURCE`.
 
+## Unreleased — Tool-output image parts carried through (view_image support)
+
+- A Responses `function_call_output.output` array may now carry image
+  parts, the routine Codex `view_image` result shape. The plugin used to
+  reject the whole request with 400 "unsupported tool content part type
+  \"input_image\"; function_call_output carries text only" — and since
+  every replay of the thread carries the part again, a thread that had
+  viewed an image once was bricked. The host's own translators accept
+  these shapes, so the plugin now mirrors them:
+  - Responses→Chat Completions leg: text parts become cc `text` parts,
+    `input_image` / `image_url` parts become cc `image_url` parts (url
+    and detail preserved; a cc-style url/detail object field is read, a
+    data: URI passes through as the url), and a part that cannot be
+    represented falls back to its raw JSON as a text part — matching
+    the host's `chatToolOutputContentPart` + `chatToolOutputFallbackPart`.
+    A stringified structured payload (output is a JSON string holding a
+    part array) resolves before the image scan, like the host's
+    string-output handling.
+  - Responses→Claude Messages leg: text parts become text blocks and
+    image parts become image blocks with a url source, or a base64
+    source for data: URIs (media type defaulting to
+    application/octet-stream) — matching the host's Responses→Claude
+    converter.
+  - Text-only tool outputs keep the existing string-flattening path
+    byte-for-byte; the image kernels return nil there, so no existing
+    behavior changes.
+- Remaining known gap: the reverse direction (Chat Completions client →
+  Responses upstream, `responses/request.go` tool-message flattening)
+  still rejects image content parts; the host codex leg converts them to
+  `input_image` output parts. Not hit by the current client; to be fixed
+  on evidence.
+
+## Unreleased — Terminal tool-args guard reclassified as upstream fault (502, retryable)
+
+- The terminal tool-args guard ("tool call arguments were incomplete at
+  stream completion") fired when the upstream finished a stream whose
+  accumulated function-call arguments did not parse as JSON. The
+  `debug-tool-args-dump` evidence settled its attribution: the upstream
+  finished with `finish_reason="length"` while degenerating inside one
+  Grep call's `pattern` field (1,709 fragments, 48,060 bytes of repeated
+  characters, no id changes) — an upstream model/length-cut defect, not a
+  request or translation fault.
+- All three guard sites (Chat route passthrough and conversion legs,
+  Messages route) now classify the failure `ClassUpstream`/502/retryable
+  via `errclass.UpstreamFallback`, matching the host's own precedent for
+  upstream-bad-tool-args stream failures
+  (`helps.ApplyPatchUpstreamErrorMessage` → 502 in the host's
+  recoverable-failure path, which cools/rotates credentials and retries).
+  The guard message now carries the upstream finish/stop reason
+  (`(upstream finish_reason "length")`), and the 400 translation verdict —
+  which wrongly blamed the client and suppressed host retries — is gone.
+- The Chat passthrough observer now records the finish reason before the
+  terminal guard reads it, so the guard message and the dump both carry
+  `finish=...` on the passthrough site too (previously always empty).
+- Known gap, accepted for now: the Messages route's openai downstream
+  (`dispatchOpenAI`) emits chat chunks without accumulating tool_use
+  arguments, so the guard only fires on the claude-verbatim and
+  responses downstreams; the conversion path (where the production
+  evidence came from) is fully covered.
+- The `debug-tool-args-dump` TEMP DIAGNOSTIC switch stays available for
+  the remaining unresolved error surfaces.
+
+## Unreleased — Responses passthrough: host-standard pairing and orphan policy
+
+- The passthrough sanitizer's pairing now mirrors the host's own
+  normalization (translatorcommon.NormalizeResponsesToolCallOutputs +
+  SanitizeOrphanResponsesToolOutputsInputDoc) instead of ad-hoc dropping:
+  - An output claims the nearest preceding unclaimed call with the same
+    call_id; a custom_tool_call_output that claims nothing becomes a user
+    message ("Tool output from <name|tool>:\n<text>", non-text parts kept
+    as raw content parts, "(empty)" when blank) and a
+    function_call_output that claims nothing is rewritten the same way —
+    instead of being forwarded to a validator that requires pairing.
+  - A mapped custom_tool_call_output carries its content parts (e.g. a
+    view_image result) through as the raw output array rather than being
+    dropped; duplicate outputs pair sequentially (first claims the call,
+    the rest become orphan messages).
+
+## Unreleased — Responses passthrough: upstream input allowlist enforced
+
+- The native Responses passthrough leg no longer forwards input items the
+  upstream validator rejects with `unsupported_input_item` ("input items may
+  be messages, function calls, function call outputs and reasoning"):
+  - Codex freeform `custom_tool_call` / `custom_tool_call_output` pairs
+    (apply_patch and friends) are rewritten one-for-one into
+    `function_call` / `function_call_output`, freeform input wrapped into
+    `{"input":...}` arguments exactly as the Chat Completions leg wraps it;
+    namespace-qualified calls keep their `ns__name` identity; a call with no
+    output, an orphan output, or an output whose text cannot be flattened
+    (e.g. an image part) is dropped with its pair.
+  - `item_reference` and the remaining out-of-allowlist item types
+    (`web_search_call`, `computer_call`/`computer_call_output`,
+    `file_search_call`, …) are dropped, the host translator's unmapped-item
+    policy.
+  - Allowlist-native items (`message`, `function_call`,
+    `function_call_output`, `reasoning`) keep passing byte-exact, as do the
+    previously handled paired server tool_search calls.
+- The Chat Completions route ignores `item_reference` like the other
+  unmapped item types instead of failing the request locally.
+
+## Unreleased — Responses passthrough: Codex tool_search items sanitized
+
+- The native Responses leg now strips Codex client-executed `tool_search_call`
+  / `tool_search_output` history items: the upstream validator accepts a
+  persisted call only as `execution:"server"` paired with one output
+  ("tool_search_call must be a server call paired with one output"), while
+  Codex persists client-executed calls that poison the thread on every
+  replay. Client calls, lone calls, and outputs orphaned by the drops are
+  removed; paired server calls pass through; bodies without tool_search
+  items are returned byte-exact. The Chat Completions route ignores the same
+  item types instead of failing the request locally (the host translator's
+  unmapped-item policy, plus openai/codex#27423 and cc-switch#7560 as
+  public corroboration).
+
+## Unreleased — FR-011: upstream error snippets widened (user-directed)
+
+- `RedactedSnippet` no longer amputates upstream error messages at 80 chars.
+  The bound now matches the 4 KiB body cap used for redaction bounding, so
+  upstream self-describing tails survive: the list of missing
+  `tool_call_ids` in a tool-pairing rejection, and the violated constraint
+  after "tool_search_call must ...", each carry the only diagnostic in the
+  error. The secret-redaction pass (bearer/api-key/query-param, errclass
+  Redact) still runs first and its boundary is unchanged — oversize bodies
+  remain head-truncated to 4 KiB before snippet extraction. Reverses the
+  earlier deliberate keep-short decision; requested Nov 2026 to diagnose the
+  persistent tool_search_call 400s relayed to api.commandcode.ai.
+
 ## Unreleased — Stream pipeline optimization and zero-output guard
 
 - Aligns upstream stream headers with the native OpenAI-compat executor

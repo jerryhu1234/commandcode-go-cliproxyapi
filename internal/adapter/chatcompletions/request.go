@@ -97,7 +97,8 @@ func isValidThinking(raw json.RawMessage) bool {
 }
 
 type imageURLField struct {
-	URL string `json:"url"`
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"` // host parity: detail carried through
 }
 
 type ccContentPart struct {
@@ -481,6 +482,19 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			}
 			out.Messages = append(out.Messages, ccMessage{Role: "assistant", ToolCalls: []shared.CCToolCall{tc}})
 		case "function_call_output", "custom_tool_call_output":
+			// Host parity (Responses→Chat translator,
+			// chatToolOutputContentPart): a tool output may carry image
+			// parts — the routine Codex view_image shape — mapped onto cc
+			// image_url content parts instead of the old text-only 400
+			// that bricked a thread once an image had entered it, because
+			// every replay carries the part again. No image parts → the
+			// existing string-flattening path is untouched.
+			if parts := shared.FunctionCallOutputImageParts(item.Output); parts != nil {
+				out.Messages = append(out.Messages, ccMessage{
+					Role: "tool", Content: parts, ToolCallID: item.CallID,
+				})
+				continue
+			}
 			text, eErr := shared.FunctionCallOutputText(item.Output)
 			if eErr != nil {
 				return nil, eErr
@@ -502,6 +516,10 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 		}
 	}
 
+	// Upstream (OpenAI-compatible) rejects any request where a tool response
+	// is separated from, or unrelated to, its assistant tool_calls message;
+	// repair the pairing before handing the request over (FR-005).
+	out.Messages = repairChatToolPairing(out.Messages)
 	return encode(out), nil
 }
 
@@ -526,7 +544,16 @@ func hasAdditionalToolDeclarations(input json.RawMessage) bool {
 
 func isCPAIgnoredResponsesItem(kind string) bool {
 	switch kind {
-	case "code_interpreter_call", "web_search_call", "file_search_call", "computer_call", "computer_call_output":
+	case "code_interpreter_call", "web_search_call", "file_search_call", "computer_call", "computer_call_output",
+		// Codex tool-search items: the upstream accepts a tool_search_call
+		// only as execution:"server" paired with one output, and Codex
+		// persists client-executed calls that reject the thread on every
+		// replay. Drop them along with the other unmapped server-side item
+		// types (same policy as the native Responses leg's sanitizer).
+		"tool_search_call", "tool_search_output",
+		// Item references need stored responses the upstream does not keep
+		// (the unsupported_input_item allowlist); there is no equivalent.
+		"item_reference":
 		return true
 	}
 	return false

@@ -517,6 +517,7 @@ func TestBuildRequestResponses(t *testing.T) {
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},
 			{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"x\":1}"},
 			{"type":"function_call","call_id":"c2","name":"g","arguments":""},
+			{"type":"function_call_output","call_id":"c2","output":"done"},
 			{"type":"function_call_output","call_id":"c1","output":"ok"},
 			{"type":"reasoning","summary":[]}
 		],
@@ -528,8 +529,8 @@ func TestBuildRequestResponses(t *testing.T) {
 		t.Fatalf("envelope fields wrong: %v", m)
 	}
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	if m0 := msgs[0].(map[string]any); m0["role"] != "system" || m0["content"] != "be nice" {
 		t.Fatalf("instructions message wrong: %v", m0)
@@ -556,7 +557,7 @@ func TestBuildRequestResponses(t *testing.T) {
 	if calls[1].(map[string]any)["function"].(map[string]any)["arguments"] != "{}" {
 		t.Fatalf("empty arguments not defaulted: %v", calls[1])
 	}
-	outMsg := msgs[5].(map[string]any)
+	outMsg := msgs[6].(map[string]any)
 	if outMsg["role"] != "tool" || outMsg["tool_call_id"] != "c1" || outMsg["content"] != "ok" {
 		t.Fatalf("function_call_output wrong: %v", outMsg)
 	}
@@ -589,8 +590,8 @@ func TestBuildRequestResponsesVariants(t *testing.T) {
 	})
 	t.Run("function_call_output array of input_text joins", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
-			`{"input":[{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
+			`{"input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
+		tool := m["messages"].([]any)[1].(map[string]any)
 		if tool["role"] != "tool" || tool["tool_call_id"] != "c1" || tool["content"] != "ab" {
 			t.Fatalf("array output not flattened: %v", tool)
 		}
@@ -889,5 +890,96 @@ func TestMalformedToolChoiceRejected(t *testing.T) {
 		if eErr == nil || !strings.Contains(eErr.Message, "malformed tool_choice") {
 			t.Fatalf("%s: err = %+v", format, eErr)
 		}
+	}
+}
+
+// Host parity for tool-output image parts (the routine Codex view_image
+// shape): the host's own Responses→Chat translator maps image parts onto
+// cc image_url content parts (chatToolOutputContentPart + fallback),
+// while the plugin used to 400 "function_call_output carries text only"
+// — bricking the thread once a client had viewed an image, because every
+// replay carries the part again.
+func TestBuildRequestResponsesToolOutputImageParts(t *testing.T) {
+	body := `{"input":[
+		{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[
+			{"type":"input_text","text":"screenshot"},
+			{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},
+		{"type":"function_call_output","call_id":"c2","output":[
+			{"type":"input_text","text":"a"},{"type":"output_text","text":"b"}]},
+		{"type":"function_call_output","call_id":"c3","output":"plain"}],
+		"tools":[{"type":"function","name":"view_image","parameters":{"type":"object"}}]}`
+	m := mustBuild(t, "openai-response", body, nil)
+	msgs := m["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("want 4 messages, got %d: %v", len(msgs), msgs)
+	}
+	// image array → typed cc parts array
+	tool := msgs[1].(map[string]any)
+	if tool["role"] != "tool" || tool["tool_call_id"] != "c1" {
+		t.Fatalf("tool message wrong: %v", tool)
+	}
+	parts, ok := tool["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("image tool content = %v, want a 2-part array", tool["content"])
+	}
+	if p0 := parts[0].(map[string]any); p0["type"] != "text" || p0["text"] != "screenshot" {
+		t.Fatalf("text part = %v", parts[0])
+	}
+	img, ok := parts[1].(map[string]any)["image_url"].(map[string]any)
+	if !ok || img["url"] != "data:image/png;base64,QUJD" {
+		t.Fatalf("image part = %v", parts[1])
+	}
+	// text-only array keeps the joined-string path
+	if c2 := msgs[2].(map[string]any)["content"]; c2 != "ab" {
+		t.Fatalf("text-only tool content = %v, want joined string", c2)
+	}
+	// string output keeps the string path
+	if c3 := msgs[3].(map[string]any)["content"]; c3 != "plain" {
+		t.Fatalf("string tool content = %v", c3)
+	}
+}
+
+// More host-parity corners of the same kernel: a cc-style image_url part
+// carries its url/detail object fields through; a stringified structured
+// output resolves before the image scan (the host parses a string output
+// into its array before hasChatToolOutputImagePart); an image part with
+// no usable URL falls back to its raw JSON as a text part
+// (chatToolOutputFallbackPart), never a 400.
+func TestBuildRequestResponsesToolOutputImageCorners(t *testing.T) {
+	buildToolImg := func(t *testing.T, output string) []any {
+		t.Helper()
+		body := `{"input":[
+			{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+			{"type":"function_call_output","call_id":"c1","output":` + output + `}],
+			"tools":[{"type":"function","name":"view_image","parameters":{"type":"object"}}]}`
+		m := mustBuild(t, "openai-response", body, nil)
+		c := m["messages"].([]any)[1].(map[string]any)["content"]
+		if _, ok := c.([]any); !ok {
+			return nil
+		}
+		return c.([]any)
+	}
+	parts := buildToolImg(t, `[{"type":"image_url","image_url":{"url":"https://x/i.png","detail":"low"}}]`)
+	if len(parts) != 1 {
+		t.Fatalf("image_url part array = %v", parts)
+	}
+	img := parts[0].(map[string]any)["image_url"].(map[string]any)
+	if img["url"] != "https://x/i.png" || img["detail"] != "low" {
+		t.Fatalf("image_url part = %v", parts[0])
+	}
+	parts = buildToolImg(t, `"[{\"type\":\"input_image\",\"image_url\":\"https://x/j.png\"}]"`)
+	if len(parts) != 1 {
+		t.Fatalf("stringified image output = %v, want resolved parts array", parts)
+	}
+	if img := parts[0].(map[string]any)["image_url"].(map[string]any); img["url"] != "https://x/j.png" {
+		t.Fatalf("stringified image part = %v", parts[0])
+	}
+	parts = buildToolImg(t, `[{"type":"input_image"}]`)
+	if len(parts) != 1 {
+		t.Fatalf("url-less image part = %v", parts)
+	}
+	if p := parts[0].(map[string]any); p["type"] != "text" || p["text"] != `{"type":"input_image"}` {
+		t.Fatalf("url-less image fallback = %v", parts[0])
 	}
 }

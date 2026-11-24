@@ -1621,9 +1621,10 @@ func TestConvertNonStreamSeamBranches(t *testing.T) {
 		eErr.Class != errclass.ClassTranslation {
 		t.Fatalf("malformed passthrough = %v", eErr)
 	}
-	long := strings.Repeat("x", 300)
-	if got := shared.RedactedSnippet(long); got != long[:80]+"..." {
-		t.Fatalf("snippet truncation = %d chars", len(got))
+	long := strings.Repeat("x", 4096+4096)
+	snippet := shared.RedactedSnippet(long)
+	if len(snippet) != 4096+3 || snippet[4096:] != "..." || snippet[:8] != long[:8] {
+		t.Fatalf("snippet truncation = %d chars", len(snippet))
 	}
 	if got := shared.RedactedSnippet("short"); got != "short" {
 		t.Fatalf("short snippet = %q", got)

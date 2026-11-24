@@ -548,6 +548,12 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 	// terminated stream that never carried visible output fails retryably so
 	// the host can fail over instead of delivering an empty reply.
 	zeroOutputFail := res.cfg.StreamZeroOutputFail
+	// TEMP DIAGNOSTIC: structural observer for the zero-output attribution
+	// dump; nil (and free) whenever the dump is disabled.
+	var zoObs *shared.ZeroOutputObserver
+	if shared.ZeroOutputDumpEnabled() {
+		zoObs = shared.NewZeroOutputObserver()
+	}
 	sawVisibleOutput := false
 	// Prefetch: one reader goroutine keeps draining the upstream via
 	// StreamRead into a small buffer while the converter/emitter loop works.
@@ -642,6 +648,9 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 		if len(payload) > 0 {
 			chunks++
 		}
+		if zoObs != nil {
+			zoObs.Observe(payload)
+		}
 		if total+bufferedBytes.Load() > res.cfg.MaxResponseBytes {
 			closeStreams(errclass.Redact("stream exceeded max-response-bytes"), nil)
 			logDone("max_bytes", upstreamClosed)
@@ -710,6 +719,12 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 	}
 	if !logged && finishCause == "" && convDone && zeroOutputFail &&
 		lastSnapshot.FinishSeen && !sawVisibleOutput {
+		// TEMP DIAGNOSTIC: record the upstream frame structure that produced
+		// this zero-output stream before the failure is surfaced.
+		if zoObs != nil {
+			dumpZeroOutputRecord(zoObs, res.rec, sourceFormat, downID, streamStart,
+				chunks, total, lastSnapshot, firstDataAt, lastProgressAt)
+		}
 		// Zero-output guard: the upstream asserted its completion terminal
 		// but nothing visible was ever converted. Mirrors the CPA >=8.0.72
 		// zero-output guard (issue #7513): fail retryably (502) instead of
@@ -765,11 +780,55 @@ func (m *Manager) logStreamFinished(route catalog.Route, sourceFormat, cause str
 	if lastProgressAt != nil {
 		fields["last_progress_ms"] = lastProgressAt.Sub(start).Milliseconds()
 	}
+	// Fold the key evidence fields into the MESSAGE itself: some host
+	// versions render only the message and drop the structured fields map,
+	// so cause/chunks must survive that rendering.
+	message := "commandcode stream finished cause=" + cause +
+		" chunks=" + strconv.FormatInt(chunks, 10) +
+		" bytes=" + strconv.FormatInt(total, 10) +
+		" finish_seen=" + strconv.FormatBool(snapshot.FinishSeen)
 	level := "warn"
 	if cause == "terminal" || cause == "eof" || cause == "finish_grace" {
 		level = "info"
 	}
-	_ = m.bridge.Log(level, "commandcode stream finished", fields)
+	_ = m.bridge.Log(level, message, fields)
+}
+
+// dumpZeroOutputRecord appends one structural JSON record for a fired
+// zero-output guard: counters (field presence, usage completion tokens) and
+// the trailing frame shapes from the observer, plus request metadata — never
+// payload content (FR-011).
+func dumpZeroOutputRecord(obs *shared.ZeroOutputObserver, rec catalog.ModelRecord, sourceFormat, downStreamID string, streamStart time.Time, chunks, total int64, snapshot shared.StreamSnapshot, firstDataAt, lastProgressAt *time.Time) {
+	record := map[string]any{
+		"ts":             time.Now().Format(time.RFC3339Nano),
+		"cause":          "zero_output",
+		"downstream":     downStreamID,
+		"source_format":  sourceFormat,
+		"model":          rec.PublicID,
+		"upstream_model": rec.UpstreamID,
+		"route":          string(rec.Protocol),
+		"duration_ms":    time.Since(streamStart).Milliseconds(),
+		"chunks":         chunks,
+		"bytes":          total,
+		"upstream_bytes": obs.Bytes(),
+		"frames":         obs.Frames(),
+		"finish_seen":    snapshot.FinishSeen,
+		"done_seen":      snapshot.DoneSeen,
+		"terminal_kind":  snapshot.TerminalKind,
+		"counters":       obs.AllCounters(),
+		"shapes":         obs.LastShapes(shared.ZeroOutputRingCapacity()),
+	}
+	if firstDataAt != nil {
+		record["first_data_ms"] = firstDataAt.Sub(streamStart).Milliseconds()
+	}
+	if lastProgressAt != nil {
+		record["last_progress_ms"] = lastProgressAt.Sub(streamStart).Milliseconds()
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		return
+	}
+	shared.AppendZeroOutputDump(string(line) + "\n")
 }
 
 // emitAll feeds converted events downstream. When batch is set (gated on the

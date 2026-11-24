@@ -387,6 +387,15 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 				"type": "tool_use", "id": item.CallID, "name": item.Name, "input": input,
 			})
 		case "function_call_output":
+			// Host parity (Responses→Claude translator): an output array
+			// with image parts becomes tool_result content blocks (text
+			// blocks, url or base64 image blocks), never the text-only 400.
+			if blocks := shared.FunctionCallOutputImageBlocks(item.Output); blocks != nil {
+				b.add("user:tool", "user", anthropicBlock{
+					"type": "tool_result", "tool_use_id": item.CallID, "content": blocks,
+				})
+				continue
+			}
 			text, eErr := shared.FunctionCallOutputText(item.Output)
 			if eErr != nil {
 				return nil, eErr

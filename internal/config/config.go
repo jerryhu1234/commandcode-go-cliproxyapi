@@ -108,6 +108,14 @@ type Config struct {
 	// remove together with the diagnostic plumbing once the guard
 	// attribution is settled.
 	DebugToolArgsDump bool
+	// ZeroOutputDump turns on the TEMP DIAGNOSTIC zero-output guard dump
+	// (commandcode-zero-output.log next to the host binary): when the guard
+	// fires, the upstream frame structure (counters + trailing shapes, never
+	// payload content) is recorded so "billed but not delivered" vs
+	// "delivered in an unrecognized shape" can be told apart. Off by default;
+	// remove together with the diagnostic plumbing once the attribution is
+	// settled.
+	ZeroOutputDump bool
 }
 
 // rawConfig mirrors the YAML shape; pointer fields distinguish "unset"
@@ -132,6 +140,7 @@ type rawConfig struct {
 	ResponsesCompatibility *string                  `yaml:"responses-compatibility"`
 	StreamZeroOutputFail   *bool                    `yaml:"stream-zero-output-fail"`
 	DebugToolArgsDump      *bool                    `yaml:"debug-tool-args-dump"`
+	ZeroOutputDump         *bool                    `yaml:"zero-output-dump"`
 }
 
 type rawPrefix struct {
@@ -273,6 +282,7 @@ func Load(yamlBytes []byte) (Config, error) {
 		ResponsesCompatibility: strings.ToLower(strings.TrimSpace(orDefault(raw.ResponsesCompatibility, DefaultResponsesCompatibility))),
 		StreamZeroOutputFail:   orDefault(raw.StreamZeroOutputFail, DefaultStreamZeroOutputFail),
 		DebugToolArgsDump:      orDefault(raw.DebugToolArgsDump, false),
+		ZeroOutputDump:         orDefault(raw.ZeroOutputDump, false),
 	}
 	if raw.CatalogURL != nil {
 		// Mirror the derived-default trim so an explicit trailing-slash

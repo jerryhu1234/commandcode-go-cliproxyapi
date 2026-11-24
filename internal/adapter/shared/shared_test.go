@@ -305,10 +305,19 @@ func TestRedactedSnippet(t *testing.T) {
 	if got := RedactedSnippet("Bearer sk-secret-123 rest"); got != "Bearer [redacted] rest" {
 		t.Fatalf("redaction = %q", got)
 	}
-	long := strings.Repeat("a", 100)
+	// Below the snippet bound the whole message survives: upstream
+	// self-describing tails (e.g. a list of rejected tool_call_ids after
+	// "must be followed by tool messages responding to each 'tool_call_id'")
+	// carry the only diagnostic in the error, and a short cap amputates it
+	// (FR-011 keeps the redaction, not the 80-char amputation).
+	medium := strings.Repeat("a", 4096)
+	if got := RedactedSnippet(medium); got != medium {
+		t.Fatalf("bounded-length snippet truncated: %d chars", len(got))
+	}
+	long := strings.Repeat("a", snippetBound+4096)
 	got := RedactedSnippet(long)
-	if got != long[:80]+"..." {
-		t.Fatalf("truncation = %d chars, tail %q", len(got), got[len(got)-4:])
+	if string(got[:snippetBound]) != long[:snippetBound] || got[snippetBound:] != "..." {
+		t.Fatalf("oversized snippet not bounded: %d chars", len(got))
 	}
 	short := "plain text"
 	if got := RedactedSnippet(short); got != short {
@@ -325,11 +334,11 @@ func TestUpstreamStatusError(t *testing.T) {
 		t.Fatalf("secret leaked: %q", e.Message)
 	}
 
-	// Oversized bodies are truncated before snippet extraction, so the
-	// message stays snippet-sized regardless of body size.
+	// Oversized bodies are truncated before snippet extraction (snippetBound),
+	// so the message never exceeds the bound regardless of body size.
 	for _, size := range []int{100, 4096, 4097, 1 << 20} {
 		e = UpstreamStatusError(500, []byte(strings.Repeat("x", size)))
-		if len(e.Message) > 83 || !strings.HasSuffix(e.Message, "...") {
+		if len(e.Message) > snippetBound {
 			t.Fatalf("size %d not bounded: %d chars", size, len(e.Message))
 		}
 	}
@@ -337,6 +346,15 @@ func TestUpstreamStatusError(t *testing.T) {
 	// Short bodies pass through as the whole redacted snippet.
 	if e := UpstreamStatusError(503, []byte("down")); e.Message != "down" {
 		t.Fatalf("short body = %q", e.Message)
+	}
+
+	// The upstream message tail survives: the diagnostic content (the list
+	// of missing tool_call_ids, the violated constraint after "must ...")
+	// sits at the end of the message, past the legacy 80-char cap.
+	tail := `Invalid request: an assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: call_00_uo1tVnJPZBCaVPceiABX3627`
+	e = UpstreamStatusError(400, []byte(`{"type":"BadRequest","code":"InvalidParameter","message":"`+tail+`"}`))
+	if !strings.HasSuffix(e.Message, tail[len(tail)-36:]) {
+		t.Fatalf("message tail amputated: %q", e.Message)
 	}
 }
 
@@ -425,12 +443,12 @@ func TestUnsupportedModelKeepsHostModelSupportVocabulary(t *testing.T) {
 // TestCloudflareChallengeKeepsHostVocabulary pins Cloudflare-challenge
 // self-classification: the host routes 403 challenges to a short-backoff
 // cooldown branch, but only when the message carries its vocabulary — which
-// depends on challenge markers surviving the 80-char redacted snippet. A
+// depends on challenge markers surviving the redacted snippet. A
 // challenge page puts "Just a moment..." deep in the HTML, so the snippet can
 // hold neither marker; the classification therefore inspects the FULL body
 // text and prefixes the host phrase without widening the snippet (FR-011).
 func TestCloudflareChallengeKeepsHostVocabulary(t *testing.T) {
-	// Marker "just a moment" sits past the 80-char snippet window.
+	// Marker "just a moment" sits past any short snippet window.
 	body := `<html><head><title>Please wait 5 seconds while we verify your request</title>` +
 		`</head><body>Just a moment while we verify. Challenge platform loading.</body></html>`
 	e := UpstreamStatusError(403, []byte(body))

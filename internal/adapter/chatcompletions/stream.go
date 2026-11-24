@@ -154,8 +154,8 @@ func NewStreamConverter(sourceFormat string, originalRequest ...[]byte) *StreamC
 // Feed consumes one upstream chunk (any split of the byte stream),
 // returning the client-protocol events completed by this chunk, whether
 // the stream is done ([DONE] seen), and a classified error for
-// malformed chunks (FR-006). Errors carry at most an 80-character
-// redacted snippet — never the full upstream body.
+// malformed chunks (FR-006). Errors carry a bounded (4 KiB) redacted
+// snippet — never the full upstream body.
 func (sc *StreamConverter) Feed(chunk []byte) (events [][]byte, done bool, eErr *errclass.Error) {
 	if sc.done {
 		return nil, true, nil
@@ -286,6 +286,14 @@ func (sc *StreamConverter) passthroughLine(line string) ([][]byte, *errclass.Err
 			if c.FinishReason != "" && !sc.streamState.Snapshot.FinishSeen {
 				sc.streamState.Finish()
 			}
+			if c.FinishReason != "" {
+				// The passthrough path never emits conversion events, so
+				// heldFinish has no flush cycle here — it only records the
+				// upstream finish reason for the terminal tool-args guard
+				// message and dump (the conversion path sets its own at the
+				// finish site before its guard reads it).
+				sc.heldFinish = c.FinishReason
+			}
 			for _, tc := range c.Delta.ToolCalls {
 				t := sc.tools[tc.Index]
 				if t == nil {
@@ -338,7 +346,16 @@ func (sc *StreamConverter) validateAccumulatedTools() *errclass.Error {
 	if failed {
 		// TEMP DIAGNOSTIC: identify the offending accumulated args.
 		dumpBadTools("cc_done", sc.heldFinish, sc)
-		return errclass.Translation("tool call arguments were incomplete at stream completion")
+		// The upstream finished the stream with unparseable function-call
+		// arguments — model degeneration or a length cut mid-arguments
+		// (dump evidence: finish="length", args truncated). Upstream
+		// fault, never a translation failure: the host's apply_patch
+		// stream failures return 502 retryable
+		// (helps.ApplyPatchUpstreamErrorMessage precedent), and a
+		// request-fault 400 would wrongly blame the client and skip the
+		// host's recoverable-failure branch.
+		return errclass.UpstreamFallback(fmt.Sprintf(
+			"tool call arguments were incomplete at stream completion (upstream finish_reason %q)", sc.heldFinish))
 	}
 	return nil
 }
@@ -844,7 +861,10 @@ func (sc *StreamConverter) responsesLine(line string) ([][]byte, *errclass.Error
 				if json.Unmarshal([]byte(shared.DefaultArgs(t.args.String())), &decoded) != nil {
 					// TEMP DIAGNOSTIC: identify the offending accumulated args.
 					dumpBadTools("cc_finish", choice.FinishReason, sc)
-					return nil, errclass.Translation("tool call arguments were incomplete at stream completion")
+					// Upstream fault (host apply_patch precedent: 502
+					// retryable) — see the cc_done guard above.
+					return nil, errclass.UpstreamFallback(fmt.Sprintf(
+						"tool call arguments were incomplete at stream completion (upstream finish_reason %q)", choice.FinishReason))
 				}
 			}
 		}

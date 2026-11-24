@@ -457,15 +457,15 @@ func TestStreamConverterClaudeVariants(t *testing.T) {
 			t.Fatalf("comment lines must be ignored: %v %v", evs, eErr)
 		}
 	})
-	t.Run("malformed chunk errors with short snippet", func(t *testing.T) {
+	t.Run("malformed chunk errors carry bounded snippet", func(t *testing.T) {
 		sc := NewStreamConverter("claude")
-		payload := `{"choices":[{"delta":{"content":"` + strings.Repeat("x", 200)
+		payload := `{"choices":[{"delta":{"content":"` + strings.Repeat("x", 4100)
 		_, _, eErr := sc.Feed([]byte("data: " + payload + "\n"))
 		if eErr == nil || eErr.Class != errclass.ClassTranslation {
 			t.Fatalf("want ClassTranslation, got %+v", eErr)
 		}
-		if len(eErr.Message) > 160 || strings.Contains(eErr.Message, payload[100:]) {
-			t.Fatalf("error echoes too much upstream body: %q", eErr.Message)
+		if len(eErr.Message) > 4096+3+len("malformed Chat Completions stream chunk: ") {
+			t.Fatalf("error echoes too much upstream body: %d chars", len(eErr.Message))
 		}
 	})
 	t.Run("partial line carried across feeds", func(t *testing.T) {
@@ -971,7 +971,7 @@ func TestStreamConverterMalformedChunkRedactsBearer(t *testing.T) {
 	if strings.Contains(eErr.Message, "sk-secret123") {
 		t.Fatalf("error leaks bearer token: %q", eErr.Message)
 	}
-	if len(eErr.Message) > 160 {
+	if len(eErr.Message) > 4096+3+len("malformed Chat Completions stream chunk: ") {
 		t.Fatalf("error not bounded: %d chars", len(eErr.Message))
 	}
 }

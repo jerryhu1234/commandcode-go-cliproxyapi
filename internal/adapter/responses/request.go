@@ -38,7 +38,16 @@ var EndpointPath = catalog.RouteResponses.EndpointPath()
 func BuildRequest(upstreamModel string, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport) ([]byte, *errclass.Error) {
 	switch sourceFormat {
 	case "openai-response":
-		return shared.RewriteModelID(upstreamModel, sourceBody, "openai-response")
+		rewritten, eErr := shared.RewriteModelID(upstreamModel, sourceBody, "openai-response")
+		if eErr != nil {
+			return nil, eErr
+		}
+		// Codex threads persist out-of-allowlist items — client-executed
+		// tool_search pairs, freeform custom tool pairs, item references —
+		// that the upstream Responses validator rejects on every replay;
+		// hold its stated input allowlist before the body goes out
+		// (FR-005 fidelity; see input_sanitize.go for the item policy).
+		return SanitizePassthroughInput(rewritten)
 	case "openai":
 		return fromChatCompletions(upstreamModel, sourceBody, ts)
 	case "claude":

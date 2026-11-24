@@ -854,8 +854,9 @@ func TestMalformedPayloadTranslationError(t *testing.T) {
 	if !strings.Contains(eErr.Message, "malformed response.output_text.delta event payload") {
 		t.Errorf("message = %q", eErr.Message)
 	}
-	if !strings.HasSuffix(eErr.Message, "...") || len(eErr.Message) > 200 {
-		t.Errorf("snippet not truncated/redacted: %q", eErr.Message)
+	// Bounded-length payloads survive whole; the tail carries the diagnostic.
+	if !strings.Contains(eErr.Message, strings.Repeat("x", 100)) || len(eErr.Message) > 4096 {
+		t.Errorf("snippet not preserved/bounded: %q", eErr.Message)
 	}
 	short, _, eErr := runStream(t, "openai", frame("response.output_text.delta", `{bad`))
 	if eErr == nil || !strings.HasSuffix(eErr.Message, "{bad") {

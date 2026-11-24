@@ -175,7 +175,11 @@ func (sc *StreamConverter) validateTools() (bool, *errclass.Error) {
 			if json.Unmarshal([]byte(raw), &v) != nil {
 				// TEMP DIAGNOSTIC: identify the offending accumulated args.
 				dumpBadTools("msg_done", sc.stopReason, sc)
-				return false, errclass.Translation("Messages tool arguments were incomplete at stream completion")
+				// The upstream stopped with unparseable tool_use
+				// arguments — upstream fault, never a translation failure
+				// (host apply_patch precedent: 502 retryable).
+				return false, errclass.UpstreamFallback(fmt.Sprintf(
+					"Messages tool arguments were incomplete at stream completion (upstream stop_reason %q)", sc.stopReason))
 			}
 		}
 	}
