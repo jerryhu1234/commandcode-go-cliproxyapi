@@ -3,7 +3,7 @@ module commandcode-go-cliproxyapi
 go 1.26.10
 
 require (
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.1
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.3
 	github.com/tidwall/gjson v1.19.0
 	github.com/tidwall/sjson v1.2.5
 	gopkg.in/yaml.v3 v3.0.1

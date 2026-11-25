@@ -1,5 +1,19 @@
 # Release Notes
 
+## Unreleased — CPA 8.1.3 dependency alignment
+
+- Audited the plugin against CPA v8.1.3 (`8cd6817`). No plugin code changes
+  are required: `sdk/pluginabi` and `sdk/pluginapi` are byte-identical to
+  v8.1.1 (schema 10; the plugin's schema-6 registration pin remains
+  accepted), `internal/pluginhost` only gained Windows/CGO build-support
+  files, and the executor-context additions (`UpstreamAttemptModel`)
+  are purely additive. The bulk of the release is host-internal
+  translator work (Antigravity/Gemini OpenAI streaming terminal-frame
+  fixes) and auth-layer refactors that live behind the plugin boundary.
+- `go.mod` bumped to `CLIProxyAPI/v8 v8.1.3`; full test suite green against
+  the new SDK, and the real-host integration harness passed against a
+  v8.1.3 source tree.
+
 ## Unreleased — CPA 8.1.1 alignment: cache-creation usage parity + dependency bump
 
 - Audited the plugin against CPA v8.1.1 (pluginabi/pluginapi and pluginhost
