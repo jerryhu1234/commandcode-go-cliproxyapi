@@ -284,8 +284,11 @@ func TestBuildRequestClaude(t *testing.T) {
 		t.Fatalf("stop wrong: %v", m["stop"])
 	}
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	// The history ends with an unanswered tool_use (t2): the repair
+	// synthesizes its result, because upstream rejects an assistant turn
+	// whose tool_calls are not all responded to.
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	sys := msgs[0].(map[string]any)
 	if sys["role"] != "system" || sys["content"] != "sys" {
@@ -480,11 +483,20 @@ func TestBuildRequestClaudeVariants(t *testing.T) {
 		}
 	})
 	t.Run("tool_result without content", func(t *testing.T) {
+		// An orphan tool_result (its tool_use_id answers no assistant
+		// tool_use in the history) cannot keep role:"tool": upstream
+		// resolves a tool message's name through the assistant tool_calls
+		// and rejects it ("tool message needs a resolvable tool name").
+		// The repair folds it into a user message with the empty-result
+		// marker so the output text still rides along.
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
-		if tool["role"] != "tool" || tool["tool_call_id"] != "t9" || tool["content"] != "" {
-			t.Fatalf("contentless tool_result wrong: %v", tool)
+		folded := m["messages"].([]any)[0].(map[string]any)
+		if folded["role"] != "user" {
+			t.Fatalf("orphan contentless tool_result kept as tool: %v", folded)
+		}
+		if folded["content"] != "Tool result was empty." {
+			t.Fatalf("contentless fold marker wrong: %v", folded)
 		}
 	})
 	t.Run("tool_result block array content", func(t *testing.T) {

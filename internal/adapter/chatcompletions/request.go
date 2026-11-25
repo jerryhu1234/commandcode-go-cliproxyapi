@@ -55,6 +55,12 @@ func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *plu
 // buildOpenAIRequest rewrites the top-level model field of an OpenAI request
 // body to upstreamModel and strips any malformed top-level thinking object.
 // DeepSeek models fail if thinking lacks a valid string type field.
+// The client history is otherwise passed through verbatim — except when its
+// tool pairing violates the upstream contract (upstream resolves each tool
+// message's name through the assistant tool_calls and rejects orphans,
+// empty tool_call_ids, and unanswered calls): in that case the messages are
+// repaired in place and the body re-serialized, while well-formed requests
+// keep the byte-identical passthrough.
 func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Error) {
 	var req map[string]json.RawMessage
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -68,8 +74,19 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 	if hasThinking && !validThinking {
 		delete(req, "thinking")
 	}
-	if raw, ok := req["model"]; ok && string(raw) == `"`+upstreamModel+`"` && (validThinking || !hasThinking) {
-		return body, nil
+	rawMessages, hasMessages := req["messages"]
+	repairedMessages, pairRepaired := repairRawChatToolPairing(rawMessages, hasMessages)
+	if pairRepaired {
+		fixed, marshalErr := json.Marshal(repairedMessages)
+		if marshalErr != nil {
+			return nil, errclass.Translation("repaired messages cannot be represented as JSON: " + marshalErr.Error())
+		}
+		req["messages"] = fixed
+	}
+	if !pairRepaired {
+		if raw, ok := req["model"]; ok && string(raw) == `"`+upstreamModel+`"` && (validThinking || !hasThinking) {
+			return body, nil
+		}
 	}
 	req["model"] = json.RawMessage(`"` + upstreamModel + `"`)
 	b, err := json.Marshal(req)
@@ -205,6 +222,12 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 			Function: shared.CCFunction{Name: t.Name, Description: t.Description, Parameters: schema},
 		})
 	}
+	// Upstream resolves every role:"tool" message's tool name through the
+	// assistant tool_calls ("tool message needs a resolvable tool name");
+	// tool_result blocks translated without a tool_use_id, or with one no
+	// assistant turn answers, must be repaired before handover — the same
+	// policy the Responses leg applies (FR-005).
+	out.Messages = repairChatToolPairing(out.Messages)
 	return encode(out), nil
 }
 

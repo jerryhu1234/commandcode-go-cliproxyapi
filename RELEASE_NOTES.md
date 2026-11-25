@@ -1,5 +1,29 @@
 # Release Notes
 
+## Unreleased — Unresolvable tool messages repaired on every inbound leg
+
+- The upstream gateway resolves each `role:"tool"` message's tool name
+  through the assistant `tool_calls` and rejects the whole request with
+  400 "Invalid request: tool message needs a resolvable tool name" when
+  the pairing cannot be resolved (empty `tool_call_id`, an output whose
+  id answers no call in the replayed history, or a call left
+  unanswered). The Responses leg already repaired these shapes; the
+  Claude and Chat-Completions legs leaked them through:
+  - `claudeToChat` now runs the same `repairChatToolPairing` policy as
+    the Responses leg: `tool_result` blocks without a `tool_use_id` and
+    orphan/non-adjacent results fold into user text, missing results
+    are synthesized as interrupted-call notes, and adjacent answers
+    keep `role:"tool"`.
+  - The Chat-Completions passthrough (`buildOpenAIRequest`) detects
+    the same violations on the client-supplied history and repairs
+    them in place (generic map transform preserving unknown message
+    fields); well-formed histories keep the byte-identical fast path.
+- Pinned behavior updates: an orphan contentless `tool_result` now
+  folds into a user message with the "Tool result was empty." marker
+  instead of reaching upstream as an unresolvable tool message, and a
+  history ending on an unanswered `tool_use` gains a synthesized
+  result instead of tripping the upstream pairing check.
+
 ## Unreleased — CPA 8.1.3 dependency alignment
 
 - Audited the plugin against CPA v8.1.3 (`8cd6817`). No plugin code changes

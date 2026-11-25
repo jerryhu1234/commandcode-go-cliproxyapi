@@ -1,5 +1,9 @@
 package chatcompletions
 
+import (
+	"encoding/json"
+)
+
 // repairChatToolPairing enforces the OpenAI-order contract that an assistant
 // message with tool_calls is immediately followed by tool messages responding
 // to every tool_call_id, and that role:"tool" messages only ever answer the
@@ -91,4 +95,136 @@ func foldedToolResultMessage(msg ccMessage) ccMessage {
 		}
 	}
 	return ccMessage{Role: "user", Content: content}
+}
+
+const (
+	rawSyntheticToolContent = "Tool call was interrupted before any output was recorded."
+	rawEmptyToolContent     = "Tool result was empty."
+)
+
+// repairRawChatToolPairing mirrors repairChatToolPairing on the generic
+// message maps of a Chat Completions passthrough body, so a client-supplied
+// history with orphan tool responses, empty tool_call_ids, or unanswered
+// tool_calls is repaired before it reaches upstream. Healthy histories come
+// back with changed=false — the caller keeps its byte-identical fast path.
+// Messages that are not JSON objects are passed through as-is (they cannot
+// express the pairing contract either way).
+func repairRawChatToolPairing(raw json.RawMessage, has bool) ([]any, bool) {
+	if !has || len(raw) == 0 {
+		return nil, false
+	}
+	var messages []any
+	if err := json.Unmarshal(raw, &messages); err != nil {
+		return nil, false // not an array: leave the body to the upstream's own diagnostics
+	}
+	return repairOpenAIMessageMaps(messages)
+}
+
+// repairOpenAIMessageMaps applies the pairing policy to decoded message
+// values, reusing repairChatToolPairing's shape: orphan and duplicate tool
+// answers fold into user messages, every unanswered call_id gains a synthetic
+// tool result, and the result is only reported as changed when something was
+// actually moved.
+func repairOpenAIMessageMaps(messages []any) ([]any, bool) {
+	msgMap := func(v any) map[string]any { m, _ := v.(map[string]any); return m }
+	out := make([]any, 0, len(messages)+1)
+	changed := false
+	fold := func(m map[string]any) any {
+		changed = true
+		folded := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			folded[k] = v
+		}
+		folded["role"] = "user"
+		delete(folded, "tool_call_id")
+		content := folded["content"]
+		switch c := content.(type) {
+		case nil:
+			folded["content"] = rawEmptyToolContent
+		case string:
+			if c == "" {
+				folded["content"] = rawEmptyToolContent
+			}
+		case []any:
+			if len(c) == 0 {
+				folded["content"] = rawEmptyToolContent
+			}
+		}
+		return folded
+	}
+	synthetic := func(id string) map[string]any {
+		changed = true
+		return map[string]any{
+			"role":         "tool",
+			"content":      rawSyntheticToolContent,
+			"tool_call_id": id,
+		}
+	}
+	for i := 0; i < len(messages); i++ {
+		msg := msgMap(messages[i])
+		if msg == nil {
+			out = append(out, messages[i])
+			continue
+		}
+		role, _ := msg["role"].(string)
+		if role == "tool" {
+			out = append(out, fold(msg))
+			continue
+		}
+		if role != "assistant" {
+			out = append(out, msg)
+			continue
+		}
+		calls, _ := msg["tool_calls"].([]any)
+		if len(calls) == 0 {
+			out = append(out, msg)
+			continue
+		}
+		pending := make(map[string]struct{}, len(calls))
+		for _, c := range calls {
+			cm, _ := c.(map[string]any)
+			if cm == nil {
+				continue
+			}
+			if id, _ := cm["id"].(string); id != "" {
+				pending[id] = struct{}{}
+			}
+		}
+		answered := make(map[string]struct{}, len(pending))
+		out = append(out, msg)
+		j := i + 1
+		for j < len(messages) {
+			next := msgMap(messages[j])
+			if next == nil {
+				break
+			}
+			nRole, _ := next["role"].(string)
+			if nRole != "tool" {
+				break
+			}
+			id, _ := next["tool_call_id"].(string)
+			if _, need := pending[id]; !need {
+				break // not an answer to this assistant turn
+			}
+			if _, done := answered[id]; done {
+				out = append(out, fold(next))
+				j++
+				continue // duplicate answer folds into user text
+			}
+			answered[id] = struct{}{}
+			out = append(out, next)
+			j++
+		}
+		for id := range pending {
+			if _, done := answered[id]; !done {
+				out = append(out, synthetic(id))
+				answered[id] = struct{}{}
+			}
+		}
+		i = j - 1
+	}
+	if !changed {
+		return messages, false
+	}
+	return out, true
 }
