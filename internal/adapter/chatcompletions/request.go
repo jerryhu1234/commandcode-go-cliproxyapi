@@ -36,6 +36,17 @@ func AuthHeaders(key string) http.Header {
 // input is ClassTranslation. Errors are descriptive and redacted — no
 // silent loss of tools or reasoning controls.
 func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, responsesCompatibility ...string) ([]byte, *errclass.Error) {
+	out, eErr := buildRequestInner(upstreamModel, sourceFormat, sourceBody, ts, responsesCompatibility...)
+	if eErr != nil {
+		return nil, eErr
+	}
+	return slimToolSchemas(out)
+}
+
+// buildRequestInner is the format dispatch proper; BuildRequest wraps it
+// with the tool-schema size pass so every CC-body emission point goes
+// through it exactly once.
+func buildRequestInner(upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, responsesCompatibility ...string) ([]byte, *errclass.Error) {
 	switch sourceFormat {
 	case "openai":
 		return buildOpenAIRequest(upstreamModel, sourceBody, ts)

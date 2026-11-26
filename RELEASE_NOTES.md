@@ -1,5 +1,32 @@
 # Release Notes
 
+## Unreleased — Oversized tool schemas slimmed before the size-limited upstream
+
+- The Moonshot-flavored backends behind the CommandCode gateway enforce a
+  hard maximum size on each tool's serialized `function.parameters` schema
+  and reject oversized ones with 400 "tools.function.parameters is not a
+  valid moonshot flavored json schema, details: <At path 'root': schema
+  exceeds maximum allowed size>". Clients routinely exceed it (schemas
+  carried from MCP/tool registries with long descriptions, defaults, and
+  examples). Every CC-body emission point now slims oversized tool
+  schemas at the boundary through one shared pass (`slimToolSchemas` in
+  the Chat-Completions adapter):
+  - stage one compacts whitespace (pretty-printing alone can trip the
+    limit),
+  - stage two strips dispensable metadata (`default`, `examples`,
+    `title`, `$schema`, `$id`, `$comment`) at every level,
+  - stage three strips nested descriptions, keeping the root one,
+  - stage four drops the root description only when nothing else fit.
+  The pass stops as soon as the schema fits (minimal intervention) and
+  never removes structure — properties, required, enums, and constraints
+  stay intact, because a truncated schema would silently change the tool
+  contract; a pathological structure-only schema is sent slimmest, and
+  the tool is never dropped.
+- The upstream limit is undocumented; 8192 serialized bytes is the safe
+  figure the upstream client ecosystem converged on. Schemas under the
+  limit — and any body without tools — keep the byte-identical
+  passthrough (no parse, no rewrite).
+
 ## Unreleased — Context-overflow errors carry the standard code
 
 - Upstream context/token-limit rejections ("Your request exceeded model
