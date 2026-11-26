@@ -38,7 +38,7 @@ func AuthHeaders(key string) http.Header {
 func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, responsesCompatibility ...string) ([]byte, *errclass.Error) {
 	switch sourceFormat {
 	case "openai":
-		return buildOpenAIRequest(upstreamModel, sourceBody)
+		return buildOpenAIRequest(upstreamModel, sourceBody, ts)
 	case "claude":
 		return claudeToChat(upstreamModel, sourceBody, ts)
 	case "openai-response":
@@ -61,7 +61,7 @@ func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *plu
 // empty tool_call_ids, and unanswered calls): in that case the messages are
 // repaired in place and the body re-serialized, while well-formed requests
 // keep the byte-identical passthrough.
-func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Error) {
+func buildOpenAIRequest(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupport) ([]byte, *errclass.Error) {
 	var req map[string]json.RawMessage
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, errclass.Translation("malformed openai request JSON: " + err.Error())
@@ -82,7 +82,7 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 	if raw, ok := req["reasoning_effort"]; ok {
 		var effort string
 		if json.Unmarshal(raw, &effort) == nil {
-			mapped, keep := thinking.UpstreamChatEffort(strings.ToLower(strings.TrimSpace(effort)))
+			mapped, keep := thinking.UpstreamChatEffort(strings.ToLower(strings.TrimSpace(effort)), ts)
 			switch {
 			case !keep:
 				delete(req, "reasoning_effort")
@@ -206,7 +206,7 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 		out.Stop = src.StopSequences
 	}
 	if shared.ThinkingEnabled(src.Thinking) {
-		if effort, keep := thinking.UpstreamChatEffort(thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts)); keep {
+		if effort, keep := thinking.UpstreamChatEffort(thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts), ts); keep {
 			out.ReasoningEffort = effort
 		}
 	}
@@ -418,7 +418,7 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			return nil, eErr
 		}
 		effort := strings.ToLower(strings.TrimSpace(src.Reasoning.Effort))
-		if mapped, keep := thinking.UpstreamChatEffort(effort); keep {
+		if mapped, keep := thinking.UpstreamChatEffort(effort, ts); keep {
 			out.ReasoningEffort = mapped
 		}
 		// Unrepresentable values ("auto") are dropped: omitting the field

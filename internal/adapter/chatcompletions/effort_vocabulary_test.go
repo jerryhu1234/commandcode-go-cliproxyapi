@@ -30,23 +30,30 @@ func TestBuildRequestClaudeSmallBudgetNotMinimal(t *testing.T) {
 func TestBuildRequestResponsesEffortVocabulary(t *testing.T) {
 	cases := []struct {
 		name   string
+		ts     *pluginapi.ThinkingSupport
 		effort string
 		want   any // string value, or nil for "field omitted"
 	}{
-		{"minimal becomes low", "minimal", "low"},
-		{"none becomes off", "none", "off"},
-		{"off stays off", "off", "off"},
-		{"auto omitted (model default)", "auto", nil},
-		{"xhigh verbatim", "xhigh", "xhigh"},
-		{"max verbatim", "max", "max"},
-		{"case folded", "High", "high"},
+		{"minimal becomes low", nil, "minimal", "low"},
+		{"none falls back to low when capability unknown", nil, "none", "low"},
+		{"off falls back to low when capability unknown", nil, "off", "low"},
+		{"none stays off when model can turn thinking off", &pluginapi.ThinkingSupport{
+			ZeroAllowed: true, Levels: []string{"none", "low", "high"},
+		}, "none", "off"},
+		{"off member in declared levels counts", &pluginapi.ThinkingSupport{
+			Levels: []string{"off", "low", "high"},
+		}, "off", "off"},
+		{"auto omitted (model default)", nil, "auto", nil},
+		{"xhigh verbatim", nil, "xhigh", "xhigh"},
+		{"max verbatim", nil, "max", "max"},
+		{"case folded", nil, "High", "high"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(
 				`{"model":"x","input":[{"type":"message","role":"user","content":"hi"}],"reasoning":{"effort":%q}}`,
 				tc.effort)
-			out, eErr := BuildRequest("m", "openai-response", []byte(body), nil)
+			out, eErr := BuildRequest("m", "openai-response", []byte(body), tc.ts)
 			m := decodeOut(t, out, eErr)
 			got, present := m["reasoning_effort"]
 			if tc.want == nil {
@@ -65,19 +72,26 @@ func TestBuildRequestResponsesEffortVocabulary(t *testing.T) {
 func TestBuildRequestOpenAIEffortPassthroughVocabulary(t *testing.T) {
 	cases := []struct {
 		name  string
+		ts    *pluginapi.ThinkingSupport
 		value string // raw reasoning_effort value in the client body
 		want  any    // expected translated value, or nil for "field removed"
 	}{
-		{"minimal becomes low", `"minimal"`, "low"},
-		{"none becomes off", `"none"`, "off"},
-		{"auto removed", `"auto"`, nil},
+		{"minimal becomes low", nil, `"minimal"`, "low"},
+		{"none falls back to low (capability unknown)", nil, `"none"`, "low"},
+		{"none falls back to low when declared without off", &pluginapi.ThinkingSupport{
+			Levels: []string{"low", "high"},
+		}, `"none"`, "low"},
+		{"none stays off when model can turn thinking off", &pluginapi.ThinkingSupport{
+			ZeroAllowed: true, Levels: []string{"none", "low", "high"},
+		}, `"none"`, "off"},
+		{"auto removed", nil, `"auto"`, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(
 				`{"model":"m","reasoning_effort":%s,"messages":[{"role":"user","content":"hi"}]}`,
 				tc.value)
-			out, eErr := BuildRequest("m", "openai", []byte(body), nil)
+			out, eErr := BuildRequest("m", "openai", []byte(body), tc.ts)
 			if eErr != nil {
 				t.Fatalf("unexpected error: %v", eErr)
 			}

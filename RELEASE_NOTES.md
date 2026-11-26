@@ -1,5 +1,28 @@
 # Release Notes
 
+## Unreleased — thinking-off requests respect per-model capability
+
+- The upstream accepts reasoning_effort "off" only on models that can turn
+  thinking off and rejects others with 400 "Model ... does not support
+  reasoning_effort \"off\"". The off-state translation now consults the
+  model's ThinkingSupport declaration (from the CommandCode model list's
+  optional thinking metadata): "off" is emitted only when the capability
+  confirms the model can disable thinking (ZeroAllowed or an explicit
+  "none"/"off" member — "off" is the upstream's spelling of the canonical
+  "none" and is now accepted as an alias throughout the thinking kernel,
+  including ValidateEffort and level filtering). When the capability is
+  unknown or excludes the off state, the request falls back to "low" —
+  the weakest enabled level, matching the host's own policy
+  (internal/thinking/validate.go: "ModeNone for a model that cannot be
+  disabled falls back to the lowest supported level", plus the OpenAI
+  applier's Levels[0] fallback). "low" is always accepted: the upstream
+  error text confirms only "off" is model-gated.
+- The capability-unknown fallback deviates from the host's applier (which
+  omits reasoning_effort entirely for unknown models): omitting hands the
+  decision to the model default — for reasoning models that means thinking
+  stays on, contradicting the client's explicit off request. The upstream
+  enum is known, so "low" is both safe and closer to the intent.
+
 ## Unreleased — reasoning_effort translated into the upstream vocabulary
 
 - The upstream CommandCode endpoint validates `reasoning_effort` against
