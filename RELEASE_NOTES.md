@@ -1,5 +1,24 @@
 # Release Notes
 
+## Unreleased — Empty translated histories guarded against upstream minItems
+
+- The upstream gateway validates array fields with minItems ≥ 1 and rejects
+  the whole request with 400 "Too small: expected array to have >=1 items"
+  when the translated body carries `"messages": []`. Every inbound leg
+  could produce that shape and now guards it:
+  - Claude leg: an empty `messages` array, or a history whose every message
+    is dropped by translation (thinking-only assistant turns, contentless
+    user turns) gains a synthesized user turn
+    ("The conversation history is empty.").
+  - Responses leg: empty `input` (`""`, `[]`, or all-contentless items)
+    gets the same placeholder turn instead of `"messages": []`.
+  - Chat-Completions passthrough: a client-supplied `"messages": []` (or
+    `null`) is replaced with the placeholder turn; any non-empty history
+    still keeps the byte-identical passthrough.
+- Whitespace-only string input is real content and passes through as a
+  user message unchanged (the guard fires only for genuinely empty
+  histories).
+
 ## Unreleased — Unresolvable tool messages repaired on every inbound leg
 
 - The upstream gateway resolves each `role:"tool"` message's tool name

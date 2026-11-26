@@ -228,7 +228,19 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 	// assistant turn answers, must be repaired before handover — the same
 	// policy the Responses leg applies (FR-005).
 	out.Messages = repairChatToolPairing(out.Messages)
+	out.Messages = ensureNonEmptyMessages(out.Messages)
 	return encode(out), nil
+}
+
+// ensureNonEmptyMessages guards the upstream minItems=1 validation on the
+// messages array ("Too small: expected array to have >=1 items"): a
+// translation that drops or never produces any message gains the
+// placeholder user turn instead of an empty array.
+func ensureNonEmptyMessages(msgs []ccMessage) []ccMessage {
+	if len(msgs) > 0 {
+		return msgs
+	}
+	return []ccMessage{{Role: "user", Content: emptyHistoryPlaceholder}}
 }
 
 // claudeResultText flattens tool_result content (string or text blocks)
@@ -543,6 +555,7 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 	// is separated from, or unrelated to, its assistant tool_calls message;
 	// repair the pairing before handing the request over (FR-005).
 	out.Messages = repairChatToolPairing(out.Messages)
+	out.Messages = ensureNonEmptyMessages(out.Messages)
 	return encode(out), nil
 }
 

@@ -59,11 +59,26 @@ func TestEmptyStringContentParityAcrossTargets(t *testing.T) {
 		checkDropped(t, out, "messages")
 	})
 	t.Run("chatcompletions target", func(t *testing.T) {
+		// The drop is uniform across targets; the Chat Completions target
+		// additionally guards its upstream's minItems=1 validation on
+		// messages ("Too small: expected array to have >=1 items") by
+		// substituting the placeholder user turn instead of "messages": [].
 		out, eErr := chatcompletions.BuildRequest("m", "openai-response", respBody, nil)
 		if eErr != nil {
 			t.Fatalf("unexpected error: %v", eErr)
 		}
-		checkDropped(t, out, "messages")
+		var m map[string]any
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatalf("output not json: %v", err)
+		}
+		msgs, ok := m["messages"].([]any)
+		if !ok || len(msgs) != 1 {
+			t.Fatalf("want the placeholder user turn: %v", m["messages"])
+		}
+		only := msgs[0].(map[string]any)
+		if only["role"] != "user" || only["content"] != "The conversation history is empty." {
+			t.Fatalf("placeholder wrong: %v", only)
+		}
 	})
 }
 

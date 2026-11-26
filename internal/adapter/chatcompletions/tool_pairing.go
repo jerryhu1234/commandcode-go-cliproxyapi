@@ -102,6 +102,14 @@ const (
 	rawEmptyToolContent     = "Tool result was empty."
 )
 
+// emptyHistoryPlaceholder is the synthesized user turn that keeps a
+// translated body from carrying "messages": [], which the upstream rejects
+// with its minItems validation ("Too small: expected array to have >=1
+// items"). Histories arrive empty when the client sends nothing, when
+// translation drops every message (e.g. a thinking-only assistant turn), or
+// when a Chat Completions passthrough carries an empty array.
+const emptyHistoryPlaceholder = "The conversation history is empty."
+
 // repairRawChatToolPairing mirrors repairChatToolPairing on the generic
 // message maps of a Chat Completions passthrough body, so a client-supplied
 // history with orphan tool responses, empty tool_call_ids, or unanswered
@@ -126,6 +134,12 @@ func repairRawChatToolPairing(raw json.RawMessage, has bool) ([]any, bool) {
 // tool result, and the result is only reported as changed when something was
 // actually moved.
 func repairOpenAIMessageMaps(messages []any) ([]any, bool) {
+	if len(messages) == 0 {
+		// Upstream validates minItems >= 1 on messages; an empty history
+		// (absent key left untouched — only an explicit empty/null array
+		// reaches here) gains the placeholder user turn.
+		return []any{map[string]any{"role": "user", "content": emptyHistoryPlaceholder}}, true
+	}
 	msgMap := func(v any) map[string]any { m, _ := v.(map[string]any); return m }
 	out := make([]any, 0, len(messages)+1)
 	changed := false
