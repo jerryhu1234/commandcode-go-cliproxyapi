@@ -79,6 +79,31 @@ func clampToSupported(level string, supported []string) string {
 	return CanonicalLevels[bestIdx]
 }
 
+// UpstreamChatEffort translates an effort value into the CommandCode Chat
+// Completions vocabulary, whose reasoning_effort enum is fixed to
+// off|low|medium|high|xhigh|max (upstream 400 "Invalid option: expected one
+// of ..."): the off state is "off" (canonical "none"), OpenAI's "minimal"
+// has no upstream member and maps to the weakest enabled level "low", and
+// "auto" is unrepresentable — callers omit the field instead (auto means
+// the model default). Unknown values pass through verbatim: the upstream
+// remains the authority for values outside this table.
+//
+// Boundary note: only the Chat-Completions upstream speaks this vocabulary;
+// the Messages-route callers that convert efforts into budget_tokens
+// (BudgetFromEffort) must not run values through it.
+func UpstreamChatEffort(effort string) (string, bool) {
+	switch effort {
+	case "", "auto":
+		return "", false
+	case "none", "off":
+		return "off", true
+	case "minimal":
+		return "low", true
+	default:
+		return effort, true
+	}
+}
+
 // EffortFromBudget converts an Anthropic-style thinking budget into the best
 // matching effort level for ts (FR-005).
 //

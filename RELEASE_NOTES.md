@@ -1,5 +1,24 @@
 # Release Notes
 
+## Unreleased — reasoning_effort translated into the upstream vocabulary
+
+- The upstream CommandCode endpoint validates `reasoning_effort` against
+  the fixed enum `off|low|medium|high|xhigh|max` and rejects other values
+  with 400 "Invalid option: expected one of ...". The plugin's canonical
+  vocabulary and the OpenAI client vocabulary differ, so every emission
+  point into a Chat-Completions body now translates via the new
+  `thinking.UpstreamChatEffort`:
+  - `"none"` → `"off"` (the upstream off-state member),
+  - `"minimal"` (tiny thinking budgets ≤512, OpenAI clients) → `"low"`,
+  - `"auto"` → the field is omitted (auto means the model default),
+  - known members pass through, unknown values stay verbatim so the
+    upstream remains the authority for anything new.
+- Applies on all three inbound legs: the Claude thinking-budget mapping
+  (which could emit `"minimal"` for small budgets), the Responses
+  `reasoning.effort` control, and the Chat-Completions passthrough's
+  top-level `reasoning_effort` (case-folded; non-string values
+  untouched). Supported values keep the byte-identical passthrough.
+
 ## Unreleased — Empty translated histories guarded against upstream minItems
 
 - The upstream gateway validates array fields with minItems ≥ 1 and rejects

@@ -239,7 +239,7 @@ func TestBuildRequestThinkingEffort(t *testing.T) {
 		}, 60000, "xhigh"},
 		{"zero allowed picks none", &pluginapi.ThinkingSupport{
 			ZeroAllowed: true, Levels: []string{"none", "low", "high"},
-		}, 0, "none"},
+		}, 0, "off"},
 		{"zero allowed without none falls to lowest", &pluginapi.ThinkingSupport{
 			ZeroAllowed: true, Levels: []string{"low", "high"},
 		}, 0, "low"},

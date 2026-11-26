@@ -74,6 +74,25 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 	if hasThinking && !validThinking {
 		delete(req, "thinking")
 	}
+	// Translate the client's reasoning_effort into the upstream vocabulary
+	// (off|low|medium|high|xhigh|max): "minimal"/"none"/"auto" would trip
+	// the upstream's fixed enum. Only rewrites when the value actually
+	// changes, so supported values keep the raw-body fast path.
+	effortChanged := false
+	if raw, ok := req["reasoning_effort"]; ok {
+		var effort string
+		if json.Unmarshal(raw, &effort) == nil {
+			mapped, keep := thinking.UpstreamChatEffort(strings.ToLower(strings.TrimSpace(effort)))
+			switch {
+			case !keep:
+				delete(req, "reasoning_effort")
+				effortChanged = true
+			case mapped != effort:
+				req["reasoning_effort"] = json.RawMessage(`"` + mapped + `"`)
+				effortChanged = true
+			}
+		}
+	}
 	rawMessages, hasMessages := req["messages"]
 	repairedMessages, pairRepaired := repairRawChatToolPairing(rawMessages, hasMessages)
 	if pairRepaired {
@@ -83,7 +102,7 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 		}
 		req["messages"] = fixed
 	}
-	if !pairRepaired {
+	if !pairRepaired && !effortChanged {
 		if raw, ok := req["model"]; ok && string(raw) == `"`+upstreamModel+`"` && (validThinking || !hasThinking) {
 			return body, nil
 		}
@@ -187,7 +206,9 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 		out.Stop = src.StopSequences
 	}
 	if shared.ThinkingEnabled(src.Thinking) {
-		out.ReasoningEffort = thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts)
+		if effort, keep := thinking.UpstreamChatEffort(thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts)); keep {
+			out.ReasoningEffort = effort
+		}
 	}
 	applyToolChoiceCC(out, src.ToolChoiceKind, src.ToolChoiceName)
 	if src.System != "" {
@@ -396,7 +417,12 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 		if eErr := thinking.ValidateEffort(src.Reasoning.Effort, ts); eErr != nil {
 			return nil, eErr
 		}
-		out.ReasoningEffort = strings.ToLower(strings.TrimSpace(src.Reasoning.Effort))
+		effort := strings.ToLower(strings.TrimSpace(src.Reasoning.Effort))
+		if mapped, keep := thinking.UpstreamChatEffort(effort); keep {
+			out.ReasoningEffort = mapped
+		}
+		// Unrepresentable values ("auto") are dropped: omitting the field
+		// gives the upstream model default, which is what auto asks for.
 	}
 	kind, tcName, tcNamespace, eErr := shared.DecodeToolChoiceIdentity(src.ToolChoice)
 	preserveRawToolChoice := false
