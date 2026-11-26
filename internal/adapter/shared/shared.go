@@ -1283,6 +1283,25 @@ func isCloudflareChallengeText(message string) bool {
 		strings.Contains(lower, "attention required")
 }
 
+// isContextOverflowText reports whether an upstream error message carries
+// context/token-limit wording. The vocabulary mirrors the host's Codex
+// terminal classifier ("context length", "context window", "too many
+// tokens", "maximum context") plus the two shapes observed beyond it: the
+// CommandCode gateway's "exceeded model token limit" and Anthropic's
+// "prompt is too long". The classifier only stamps the standard
+// "context_length_exceeded" code when this matches; message text is never
+// rewritten.
+func isContextOverflowText(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "exceeded model token limit") ||
+		strings.Contains(lower, "context length") ||
+		strings.Contains(lower, "context_length") ||
+		strings.Contains(lower, "context window") ||
+		strings.Contains(lower, "too many tokens") ||
+		strings.Contains(lower, "maximum context") ||
+		strings.Contains(lower, "prompt is too long")
+}
+
 // UpstreamStatusError classifies an upstream >=400 response body into one
 // kernel used by every adapter and the executor: the body is truncated to
 // its head before redacted-snippet extraction, then classified per §7 via
@@ -1321,6 +1340,18 @@ func ClassifyUpstreamError(status int, code, message string) *errclass.Error {
 		e.Class = errclass.ClassUpstream
 		e.Retryable = true
 		e.Message = "cloudflare challenge: " + e.Message
+	}
+	// Context-overflow recognition (host parity: the Codex executor's
+	// terminal classifier maps the same vocabulary to its semantic
+	// "context_too_large" code): the upstream's overflow wording varies by
+	// provider and the observed CommandCode shape carries no code at all,
+	// so the plugin stamps the standard OpenAI "context_length_exceeded"
+	// code onto the envelope — clients key on it to trigger compaction
+	// instead of surfacing a dead-end 400. The message text is preserved
+	// verbatim and the failure stays non-retryable: retrying or rotating
+	// credentials cannot shrink a conversation.
+	if isContextOverflowText(message) {
+		e.UpstreamCode = "context_length_exceeded"
 	}
 	// Billing exhaustion (FR-billing): any 400 whose message carries the
 	// "insufficient credits" billing wording is re-exposed as 402 — the status

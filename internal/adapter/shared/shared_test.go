@@ -421,6 +421,48 @@ func TestBillingExhaustionRemapSurvivesCodeVariants(t *testing.T) {
 	}
 }
 
+// TestContextOverflowGetsStandardCode pins context/token-overflow
+// recognition (host parity: the Codex executor's terminal classifier maps
+// the same vocabulary to its semantic "context_too_large" code): the
+// upstream's overflow wording varies by provider and carries no stable
+// code, so the plugin stamps the standard OpenAI
+// "context_length_exceeded" code onto the envelope — clients key on it to
+// trigger compaction instead of surfacing a dead-end 400. The message text
+// survives verbatim and the failure stays non-retryable.
+func TestContextOverflowGetsStandardCode(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"commandcode wording", 400, `{"error":{"message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 430035)","type":"AI_APICallError"}}`},
+		{"openai wording", 400, `{"error":{"message":"This model's maximum context length is 262144 tokens. However, you requested 430035 tokens.","type":"invalid_request_error"}}`},
+		{"anthropic wording", 400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 430035 tokens > 262144 maximum"}}`},
+		{"payload too large", 413, `{"error":{"message":"context length exceeded"}}`},
+	}
+	for _, tc := range tests {
+		e := UpstreamStatusError(tc.status, []byte(tc.body))
+		if e.UpstreamCode != "context_length_exceeded" {
+			t.Errorf("%s: upstream code = %q, want context_length_exceeded", tc.name, e.UpstreamCode)
+		}
+		if e.Retryable {
+			t.Errorf("%s: overflow marked retryable", tc.name)
+		}
+		if e.Message == "" {
+			t.Errorf("%s: message lost", tc.name)
+		}
+	}
+}
+
+// TestContextOverflowNeedsOverflowVocabulary keeps the stamp off unrelated
+// 400s: only genuine overflow wording earns the standard code.
+func TestContextOverflowNeedsOverflowVocabulary(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name"}}`))
+	if e.UpstreamCode == "context_length_exceeded" {
+		t.Fatalf("non-overflow 400 stamped with overflow code: %+v", e)
+	}
+}
+
 // TestUnsupportedModelKeepsHostModelSupportVocabulary makes an upstream
 // "unsupported_model" rejection visible to the host's model-support matcher:
 // the host keeps only the message text (dropping provider codes) and requires

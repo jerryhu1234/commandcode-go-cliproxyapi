@@ -1,5 +1,23 @@
 # Release Notes
 
+## Unreleased — Context-overflow errors carry the standard code
+
+- Upstream context/token-limit rejections ("Your request exceeded model
+  token limit", "context length", "prompt is too long", ...) carry no
+  stable code, so the plugin now stamps the standard OpenAI
+  `context_length_exceeded` code onto the error envelope while keeping
+  the message verbatim — host parity with the Codex executor's terminal
+  classifier, which maps the same vocabulary to its semantic
+  "context_too_large". Clients that key on the standard code can
+  recognize the overflow and compact instead of surfacing a dead-end
+  400; the failure stays non-retryable (rotating credentials cannot
+  shrink a conversation).
+- Overflow itself is not a plugin-side defect: the plugin neither
+  truncates history nor pre-checks token counts (neither does the host);
+  history management is the client's responsibility, driven by the
+  model metadata the plugin already publishes (`context_length`,
+  `max_completion_tokens` per model).
+
 ## Unreleased — thinking-off requests respect per-model capability
 
 - The upstream accepts reasoning_effort "off" only on models that can turn
