@@ -463,6 +463,36 @@ func TestContextOverflowNeedsOverflowVocabulary(t *testing.T) {
 	}
 }
 
+// TestCloudflareWorkerErrorPageGetsCleanMessage pins the Cloudflare HTML
+// error-page recognition (observed shape: HTTP 503, error 1102 "Worker
+// exceeded resource limits" from api.commandcode.ai): the body is an HTML
+// document with no JSON error.message, so the raw kernel would otherwise
+// forward the truncated page markup as the message. The page title is
+// extracted instead and the failure keeps its 5xx semantics (upstream
+// class, retryable).
+func TestCloudflareWorkerErrorPageGetsCleanMessage(t *testing.T) {
+	body := `<!DOCTYPE html><!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]--><head><title>Worker exceeded resource limits | api.commandcode.ai | Cloudflare</title></head><body><h1><span class="cf-error-type">Error</span> <span class="cf-error-code">1102</span></h1><h2 class="cf-subheadline">Worker exceeded resource limits</h2></body></html>`
+	e := UpstreamStatusError(503, []byte(body))
+	if e.Class != errclass.ClassUpstream || !e.Retryable {
+		t.Fatalf("cloudflare worker error must keep 5xx semantics: %+v", e)
+	}
+	if strings.Contains(e.Message, "<html") || strings.Contains(e.Message, "<h1") {
+		t.Fatalf("HTML markup leaked into the message: %q", e.Message)
+	}
+	if !strings.Contains(strings.ToLower(e.Message), "worker exceeded resource limits") {
+		t.Fatalf("message lost the page title: %q", e.Message)
+	}
+}
+
+// TestJSONErrorBodyKeepsJSONExtraction keeps the new page recognition from
+// shadowing ordinary JSON error bodies.
+func TestJSONErrorBodyKeepsJSONExtraction(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name","type":"BadRequest"}}`))
+	if e.Message != "Invalid request: tool message needs a resolvable tool name" {
+		t.Fatalf("JSON extraction changed: %q", e.Message)
+	}
+}
+
 // TestUnsupportedModelKeepsHostModelSupportVocabulary makes an upstream
 // "unsupported_model" rejection visible to the host's model-support matcher:
 // the host keeps only the message text (dropping provider codes) and requires

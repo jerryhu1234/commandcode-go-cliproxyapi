@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -1313,10 +1314,44 @@ func UpstreamStatusError(status int, body []byte) *errclass.Error {
 	}
 	code, message := upstreamErrorDetails(body)
 	if message == "" {
-		message = string(body)
+		// Non-JSON failure bodies (observed: Cloudflare HTML error pages,
+		// e.g. 503 error 1102 "Worker exceeded resource limits" from
+		// api.commandcode.ai) would otherwise forward the truncated page
+		// markup as the message; the page title is the human-readable
+		// summary the page itself offers. Challenge pages are exempt —
+		// their classification depends on markup vocabulary (challenge
+		// platform markers) that a clean title would strip, so those keep
+		// the raw-body path.
+		if title, ok := htmlErrorPageTitle(body); ok && !isCloudflareChallengeText(string(body)) {
+			message = title
+		} else {
+			message = string(body)
+		}
 	}
 	return ClassifyUpstreamError(status, code, message)
 }
+
+// htmlErrorPageTitle extracts the <title> from an HTML error page when the
+// body carries one; okSlim — ok — is false for anything that does not look
+// like markup, so JSON bodies and plain text keep the raw fallback.
+func htmlErrorPageTitle(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return "", false
+	}
+	m := htmlTitleRe.FindSubmatch(trimmed)
+	if m == nil {
+		return "", false
+	}
+	title := strings.TrimSpace(string(m[1]))
+	if title == "" {
+		return "", false
+	}
+	return title, true
+}
+
+// htmlTitleRe matches the <title> element of an HTML error page.
+var htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // ClassifyUpstreamError classifies an upstream protocol error while retaining
 // a safe provider code for the executor envelope.
