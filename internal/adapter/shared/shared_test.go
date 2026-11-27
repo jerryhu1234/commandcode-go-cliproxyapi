@@ -493,6 +493,22 @@ func TestJSONErrorBodyKeepsJSONExtraction(t *testing.T) {
 	}
 }
 
+// TestWeeklyPlanUsageLimitIsQuota extends the bounded quota vocabulary
+// (FR §7 heuristic: quota | insufficient credits | usage limit): the
+// CommandCode plan windows arrive as 429 "You've reached your weekly usage
+// limit for your plan ... resets at <ISO>" — a plan quota, not a generic
+// rate limit — so the host cooldown routing sees quota semantics.
+func TestWeeklyPlanUsageLimitIsQuota(t *testing.T) {
+	body := `{"error":{"message":"You've reached your weekly usage limit for your plan. Your limit resets at 2026-11-29T07:36:53.975Z. Please wait for the window to reset or upgrade your plan to continue.","type":"AI_APICallError"}}`
+	e := UpstreamStatusError(429, []byte(body))
+	if e.Class != errclass.ClassQuota {
+		t.Fatalf("class = %v, want quota", e.Class)
+	}
+	if !e.Retryable || e.StatusCode != 429 {
+		t.Fatalf("classification = %+v, want retryable 429", e)
+	}
+}
+
 // TestUnsupportedModelKeepsHostModelSupportVocabulary makes an upstream
 // "unsupported_model" rejection visible to the host's model-support matcher:
 // the host keeps only the message text (dropping provider codes) and requires

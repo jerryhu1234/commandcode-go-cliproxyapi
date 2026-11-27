@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -331,22 +332,58 @@ func classEnvelope(e *errclass.Error) []byte {
 // classEnvelopeWithRetry adds the wire retry hint: RetryAfterSeconds exists
 // in the pluginabi contract and the host's conductor times credential
 // cooldowns from it; older hosts silently ignore it, so nothing depends on
-// its presence. Only the delta-seconds form is parsed (an HTTP-date cannot
-// be interpreted without clock skew risk); values are floored to positive
-// ints and capped at an hour so a buggy upstream cannot pin a credential.
+// its presence. Only the delta-seconds form is parsed from the header (an
+// HTTP-date cannot be interpreted without clock skew risk); when the header
+// is absent, a body message that carries an absolute reset instant
+// (CommandCode plan windows: "Your limit resets at <ISO>") yields the
+// seconds until it — a small skew is tolerable, an already-passed instant
+// yields no hint. Values are floored to positive ints and capped at an hour
+// so a buggy upstream cannot pin a credential.
 func classEnvelopeWithRetry(e *errclass.Error, headers http.Header) []byte {
 	wire := errclass.ToEnvelopeError(e)
+	secs := 0
 	if headers != nil {
-		if secs, err := strconv.Atoi(strings.TrimSpace(headers.Get("Retry-After"))); err == nil && secs > 0 {
-			if secs > 3600 {
-				secs = 3600
-			}
-			wire.RetryAfterSeconds = secs
+		if parsed, err := strconv.Atoi(strings.TrimSpace(headers.Get("Retry-After"))); err == nil && parsed > 0 {
+			secs = parsed
 		}
+	}
+	if secs == 0 {
+		secs = retryAfterFromMessage(e.Message)
+	}
+	if secs > 0 {
+		if secs > 3600 {
+			secs = 3600
+		}
+		wire.RetryAfterSeconds = secs
 	}
 	out, _ := json.Marshal(pluginabi.Envelope{OK: false, Error: &wire})
 	return out
 }
+
+// retryAfterFromMessage extracts "resets at <ISO timestamp>"-style absolute
+// instants from a classified upstream message and converts them into
+// seconds-from-now; 0 when the message carries none or the instant already
+// passed.
+func retryAfterFromMessage(message string) int {
+	m := resetInstantRe.FindStringSubmatch(message)
+	if m == nil {
+		return 0
+	}
+	reset, err := time.Parse(time.RFC3339Nano, m[1])
+	if err != nil {
+		return 0
+	}
+	secs := int(time.Until(reset).Seconds())
+	if secs <= 0 {
+		return 0
+	}
+	return secs
+}
+
+// resetInstantRe matches the absolute reset instant in CommandCode plan
+// window messages: "Your limit resets at 2026-11-29T07:36:53.975Z" (the
+// observed shape) with tolerant whitespace and offset spellings.
+var resetInstantRe = regexp.MustCompile(`(?i)resets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2}))`)
 
 // streamConverter is the common shape of the three adapters' stream
 // converters: feed one upstream SSE chunk, get translated client events.

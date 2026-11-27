@@ -1,5 +1,35 @@
 # Release Notes
 
+## Unreleased — Plan-window 429s carry quota semantics and a reset hint
+
+- CommandCode plan usage windows arrive as 429 "You've reached your
+  weekly usage limit for your plan. Your limit resets at <ISO>." Two
+  alignment fixes:
+  - the bounded quota vocabulary now includes "usage limit", so the
+    envelope classifies these as `quota` (a plan quota) instead of a
+    generic rate limit;
+  - the message's absolute reset instant is converted into the wire
+    `retry_after_seconds` hint when the upstream sends no `Retry-After`
+    header — the host's conductor times the credential cooldown from it
+    instead of default-backoff-retrying a multi-day window. A header,
+    when present, still wins; the instant is floored to positive ints
+    and capped at an hour like the header form, and an already-passed
+    instant yields no hint (retry immediately).
+- The 429 status itself is upstream-verbatim: the plugin rewrites a
+  status only for the documented "insufficient credits" 400→402 billing
+  remap, which requires that exact vocabulary.
+
+## Unreleased — Cloudflare HTML error pages get a clean message
+
+- Observed upstream failure: HTTP 503, Cloudflare error 1102 "Worker
+  exceeded resource limits" from api.commandcode.ai. The body is an HTML
+  document with no JSON `error.message`, so the error kernel forwarded
+  the truncated page markup as the message. Non-JSON markup bodies now
+  contribute their page `<title>` as the message instead; challenge
+  pages are exempt — their classification depends on markup vocabulary
+  (challenge-platform markers) a clean title would strip. 5xx semantics
+  (upstream class, retryable) are unchanged.
+
 ## Unreleased — Oversized tool schemas slimmed before the size-limited upstream
 
 - The Moonshot-flavored backends behind the CommandCode gateway enforce a
