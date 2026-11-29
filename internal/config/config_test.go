@@ -237,6 +237,23 @@ func TestDebugToolArgsDumpDefaultAndExplicit(t *testing.T) {
 	}
 }
 
+func TestZeroOutputDumpDefaultAndExplicit(t *testing.T) {
+	c, err := Load([]byte(withKey))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if c.ZeroOutputDump {
+		t.Fatalf("ZeroOutputDump default = true, want false")
+	}
+	c, err = Load([]byte(withKey + "zero-output-dump: true\n"))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !c.ZeroOutputDump {
+		t.Fatalf("ZeroOutputDump explicit true not preserved")
+	}
+}
+
 func TestStreamTimeoutRejections(t *testing.T) {
 	tests := []struct {
 		name string

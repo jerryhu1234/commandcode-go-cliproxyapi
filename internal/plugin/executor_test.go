@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1621,9 +1622,10 @@ func TestConvertNonStreamSeamBranches(t *testing.T) {
 		eErr.Class != errclass.ClassTranslation {
 		t.Fatalf("malformed passthrough = %v", eErr)
 	}
-	long := strings.Repeat("x", 300)
-	if got := shared.RedactedSnippet(long); got != long[:80]+"..." {
-		t.Fatalf("snippet truncation = %d chars", len(got))
+	long := strings.Repeat("x", 4096+4096)
+	snippet := shared.RedactedSnippet(long)
+	if len(snippet) != 4096+3 || snippet[4096:] != "..." || snippet[:8] != long[:8] {
+		t.Fatalf("snippet truncation = %d chars", len(snippet))
 	}
 	if got := shared.RedactedSnippet("short"); got != "short" {
 		t.Fatalf("short snippet = %q", got)
@@ -1948,6 +1950,62 @@ func TestExecuteNonStreamCarriesUpstreamRetryAfter(t *testing.T) {
 	}
 	if env.Error.RetryAfterSeconds != 30 {
 		t.Fatalf("retry_after_seconds = %d, want 30 parsed from the upstream Retry-After header", env.Error.RetryAfterSeconds)
+	}
+}
+
+// TestExecuteNonStreamCarriesBodyResetHint extends the retry-hint chain
+// to CommandCode plan windows: their 429 carries no Retry-After header,
+// only a body message "Your limit resets at <ISO timestamp>". The hint is
+// derived from that timestamp (floored to positive ints, hour-capped like
+// the header form so a buggy upstream cannot pin a credential): a
+// long window saturates the cap, a short window carries its own seconds,
+// and a header, when present, still wins.
+func TestExecuteNonStreamCarriesBodyResetHint(t *testing.T) {
+	tests := []struct {
+		name      string
+		resetIn   time.Duration
+		want      int
+		tolerance int
+	}{
+		{"long window saturates the hour cap", 48 * time.Hour, 3600, 0},
+		{"short window carries its own seconds", 20 * time.Minute, 1200, 90},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAt := time.Now().UTC().Add(tc.resetIn).Format("2006-01-02T15:04:05.000Z07:00")
+			body := fmt.Sprintf(`{"error":{"message":"You've reached your weekly usage limit for your plan. Your limit resets at %s. Please wait for the window to reset or upgrade your plan to continue.","type":"AI_APICallError"}}`, resetAt)
+			f := &fakeCaller{responder: func(method string, payload []byte) ([]byte, error) {
+				if method == pluginabi.MethodHostHTTPDo {
+					var wire map[string]any
+					_ = json.Unmarshal(payload, &wire)
+					if url, _ := wire["url"].(string); strings.HasSuffix(url, "/chat/completions") {
+						return hostOK(pluginapi.HTTPResponse{
+							StatusCode: http.StatusTooManyRequests,
+							Body:       []byte(body),
+						}), nil
+					}
+					return hostOK(pluginapi.HTTPResponse{
+						StatusCode: http.StatusOK,
+						Headers:    http.Header{"Content-Type": []string{"application/json"}},
+						Body:       []byte(testCatalogJSON),
+					}), nil
+				}
+				return hostOK(map[string]any{}), nil
+			}}
+			m := NewManager(NewHostBridge(f.call))
+			t.Cleanup(func() { _, _ = m.HandleCall("plugin.shutdown", nil) })
+			if _, err := m.HandleCall("plugin.register", lifecycleRequestBody(testValidYAML)); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+			env := mustExecute(t, m, "commandcode/glm-5.3", "openai", []byte(ccRequestBody))
+			if env.OK || env.Error == nil {
+				t.Fatalf("want error envelope, got %+v", env)
+			}
+			got := env.Error.RetryAfterSeconds
+			if got < tc.want-tc.tolerance || got > tc.want+tc.tolerance {
+				t.Fatalf("retry_after_seconds = %d, want %d (±%d)", got, tc.want, tc.tolerance)
+			}
+		})
 	}
 }
 

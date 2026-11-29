@@ -305,10 +305,19 @@ func TestRedactedSnippet(t *testing.T) {
 	if got := RedactedSnippet("Bearer sk-secret-123 rest"); got != "Bearer [redacted] rest" {
 		t.Fatalf("redaction = %q", got)
 	}
-	long := strings.Repeat("a", 100)
+	// Below the snippet bound the whole message survives: upstream
+	// self-describing tails (e.g. a list of rejected tool_call_ids after
+	// "must be followed by tool messages responding to each 'tool_call_id'")
+	// carry the only diagnostic in the error, and a short cap amputates it
+	// (FR-011 keeps the redaction, not the 80-char amputation).
+	medium := strings.Repeat("a", 4096)
+	if got := RedactedSnippet(medium); got != medium {
+		t.Fatalf("bounded-length snippet truncated: %d chars", len(got))
+	}
+	long := strings.Repeat("a", snippetBound+4096)
 	got := RedactedSnippet(long)
-	if got != long[:80]+"..." {
-		t.Fatalf("truncation = %d chars, tail %q", len(got), got[len(got)-4:])
+	if string(got[:snippetBound]) != long[:snippetBound] || got[snippetBound:] != "..." {
+		t.Fatalf("oversized snippet not bounded: %d chars", len(got))
 	}
 	short := "plain text"
 	if got := RedactedSnippet(short); got != short {
@@ -325,11 +334,11 @@ func TestUpstreamStatusError(t *testing.T) {
 		t.Fatalf("secret leaked: %q", e.Message)
 	}
 
-	// Oversized bodies are truncated before snippet extraction, so the
-	// message stays snippet-sized regardless of body size.
+	// Oversized bodies are truncated before snippet extraction (snippetBound),
+	// so the message never exceeds the bound regardless of body size.
 	for _, size := range []int{100, 4096, 4097, 1 << 20} {
 		e = UpstreamStatusError(500, []byte(strings.Repeat("x", size)))
-		if len(e.Message) > 83 || !strings.HasSuffix(e.Message, "...") {
+		if len(e.Message) > snippetBound {
 			t.Fatalf("size %d not bounded: %d chars", size, len(e.Message))
 		}
 	}
@@ -337,6 +346,15 @@ func TestUpstreamStatusError(t *testing.T) {
 	// Short bodies pass through as the whole redacted snippet.
 	if e := UpstreamStatusError(503, []byte("down")); e.Message != "down" {
 		t.Fatalf("short body = %q", e.Message)
+	}
+
+	// The upstream message tail survives: the diagnostic content (the list
+	// of missing tool_call_ids, the violated constraint after "must ...")
+	// sits at the end of the message, past the legacy 80-char cap.
+	tail := `Invalid request: an assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: call_00_uo1tVnJPZBCaVPceiABX3627`
+	e = UpstreamStatusError(400, []byte(`{"type":"BadRequest","code":"InvalidParameter","message":"`+tail+`"}`))
+	if !strings.HasSuffix(e.Message, tail[len(tail)-36:]) {
+		t.Fatalf("message tail amputated: %q", e.Message)
 	}
 }
 
@@ -403,6 +421,94 @@ func TestBillingExhaustionRemapSurvivesCodeVariants(t *testing.T) {
 	}
 }
 
+// TestContextOverflowGetsStandardCode pins context/token-overflow
+// recognition (host parity: the Codex executor's terminal classifier maps
+// the same vocabulary to its semantic "context_too_large" code): the
+// upstream's overflow wording varies by provider and carries no stable
+// code, so the plugin stamps the standard OpenAI
+// "context_length_exceeded" code onto the envelope — clients key on it to
+// trigger compaction instead of surfacing a dead-end 400. The message text
+// survives verbatim and the failure stays non-retryable.
+func TestContextOverflowGetsStandardCode(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"commandcode wording", 400, `{"error":{"message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 430035)","type":"AI_APICallError"}}`},
+		{"openai wording", 400, `{"error":{"message":"This model's maximum context length is 262144 tokens. However, you requested 430035 tokens.","type":"invalid_request_error"}}`},
+		{"anthropic wording", 400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 430035 tokens > 262144 maximum"}}`},
+		{"payload too large", 413, `{"error":{"message":"context length exceeded"}}`},
+	}
+	for _, tc := range tests {
+		e := UpstreamStatusError(tc.status, []byte(tc.body))
+		if e.UpstreamCode != "context_length_exceeded" {
+			t.Errorf("%s: upstream code = %q, want context_length_exceeded", tc.name, e.UpstreamCode)
+		}
+		if e.Retryable {
+			t.Errorf("%s: overflow marked retryable", tc.name)
+		}
+		if e.Message == "" {
+			t.Errorf("%s: message lost", tc.name)
+		}
+	}
+}
+
+// TestContextOverflowNeedsOverflowVocabulary keeps the stamp off unrelated
+// 400s: only genuine overflow wording earns the standard code.
+func TestContextOverflowNeedsOverflowVocabulary(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name"}}`))
+	if e.UpstreamCode == "context_length_exceeded" {
+		t.Fatalf("non-overflow 400 stamped with overflow code: %+v", e)
+	}
+}
+
+// TestCloudflareWorkerErrorPageGetsCleanMessage pins the Cloudflare HTML
+// error-page recognition (observed shape: HTTP 503, error 1102 "Worker
+// exceeded resource limits" from api.commandcode.ai): the body is an HTML
+// document with no JSON error.message, so the raw kernel would otherwise
+// forward the truncated page markup as the message. The page title is
+// extracted instead and the failure keeps its 5xx semantics (upstream
+// class, retryable).
+func TestCloudflareWorkerErrorPageGetsCleanMessage(t *testing.T) {
+	body := `<!DOCTYPE html><!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]--><head><title>Worker exceeded resource limits | api.commandcode.ai | Cloudflare</title></head><body><h1><span class="cf-error-type">Error</span> <span class="cf-error-code">1102</span></h1><h2 class="cf-subheadline">Worker exceeded resource limits</h2></body></html>`
+	e := UpstreamStatusError(503, []byte(body))
+	if e.Class != errclass.ClassUpstream || !e.Retryable {
+		t.Fatalf("cloudflare worker error must keep 5xx semantics: %+v", e)
+	}
+	if strings.Contains(e.Message, "<html") || strings.Contains(e.Message, "<h1") {
+		t.Fatalf("HTML markup leaked into the message: %q", e.Message)
+	}
+	if !strings.Contains(strings.ToLower(e.Message), "worker exceeded resource limits") {
+		t.Fatalf("message lost the page title: %q", e.Message)
+	}
+}
+
+// TestJSONErrorBodyKeepsJSONExtraction keeps the new page recognition from
+// shadowing ordinary JSON error bodies.
+func TestJSONErrorBodyKeepsJSONExtraction(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name","type":"BadRequest"}}`))
+	if e.Message != "Invalid request: tool message needs a resolvable tool name" {
+		t.Fatalf("JSON extraction changed: %q", e.Message)
+	}
+}
+
+// TestWeeklyPlanUsageLimitIsQuota extends the bounded quota vocabulary
+// (FR §7 heuristic: quota | insufficient credits | usage limit): the
+// CommandCode plan windows arrive as 429 "You've reached your weekly usage
+// limit for your plan ... resets at <ISO>" — a plan quota, not a generic
+// rate limit — so the host cooldown routing sees quota semantics.
+func TestWeeklyPlanUsageLimitIsQuota(t *testing.T) {
+	body := `{"error":{"message":"You've reached your weekly usage limit for your plan. Your limit resets at 2026-11-29T07:36:53.975Z. Please wait for the window to reset or upgrade your plan to continue.","type":"AI_APICallError"}}`
+	e := UpstreamStatusError(429, []byte(body))
+	if e.Class != errclass.ClassQuota {
+		t.Fatalf("class = %v, want quota", e.Class)
+	}
+	if !e.Retryable || e.StatusCode != 429 {
+		t.Fatalf("classification = %+v, want retryable 429", e)
+	}
+}
+
 // TestUnsupportedModelKeepsHostModelSupportVocabulary makes an upstream
 // "unsupported_model" rejection visible to the host's model-support matcher:
 // the host keeps only the message text (dropping provider codes) and requires
@@ -425,12 +531,12 @@ func TestUnsupportedModelKeepsHostModelSupportVocabulary(t *testing.T) {
 // TestCloudflareChallengeKeepsHostVocabulary pins Cloudflare-challenge
 // self-classification: the host routes 403 challenges to a short-backoff
 // cooldown branch, but only when the message carries its vocabulary — which
-// depends on challenge markers surviving the 80-char redacted snippet. A
+// depends on challenge markers surviving the redacted snippet. A
 // challenge page puts "Just a moment..." deep in the HTML, so the snippet can
 // hold neither marker; the classification therefore inspects the FULL body
 // text and prefixes the host phrase without widening the snippet (FR-011).
 func TestCloudflareChallengeKeepsHostVocabulary(t *testing.T) {
-	// Marker "just a moment" sits past the 80-char snippet window.
+	// Marker "just a moment" sits past any short snippet window.
 	body := `<html><head><title>Please wait 5 seconds while we verify your request</title>` +
 		`</head><body>Just a moment while we verify. Challenge platform loading.</body></html>`
 	e := UpstreamStatusError(403, []byte(body))

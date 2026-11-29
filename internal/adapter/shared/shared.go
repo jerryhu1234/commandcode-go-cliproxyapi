@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -496,6 +497,170 @@ func FunctionCallOutputText(raw json.RawMessage) (string, *errclass.Error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// ---- tool-output image parts (host parity) ------------------------------
+//
+// FunctionCallOutputImageParts / FunctionCallOutputImageBlocks decode a
+// Responses function_call_output.output that carries IMAGE parts — the
+// routine Codex view_image shape. The host's own translators never
+// reject these: the Responses→Chat leg maps them onto {"type":"image_url"}
+// content parts with a raw-JSON text fallback (chatToolOutputContentPart
+// / chatToolOutputFallbackPart), and the Responses→Claude leg maps them
+// onto image blocks with a url source, or a base64 source for data: URLs.
+// The plugin used to 400 this shape ("function_call_output carries text
+// only"), bricking a thread once a client had viewed an image: every
+// replay carries the part again. A stringified structured payload
+// (output is a JSON string holding a part array) resolves before the
+// image scan, exactly like the host's own string-output handling.
+// Text-only outputs keep the string-flattening path: both kernels return
+// nil there so call sites fall back to FunctionCallOutputText unchanged.
+
+type toolOutputPart struct {
+	kind     byte // toolPartText / toolPartImage / toolPartRaw
+	text     string
+	imageURL string
+	detail   string
+	raw      string // original JSON of an unrepresentable part
+}
+
+const (
+	toolPartText  = 't'
+	toolPartImage = 'i'
+	toolPartRaw   = 'r'
+)
+
+// decodeToolOutputItems extracts the part sequence of a tool output; has
+// image reports whether any image part appeared (its URL may still be
+// unusable — the kernels then fall back to raw-JSON text parts).
+func decodeToolOutputItems(raw json.RawMessage) (parts []toolOutputPart, hasImage bool) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		raw = []byte(s)
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw, &arr) != nil {
+		return nil, false
+	}
+	for _, item := range arr {
+		var p struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			ImageURL json.RawMessage `json:"image_url"`
+			Detail   string          `json:"detail"`
+		}
+		if json.Unmarshal(item, &p) != nil {
+			parts = append(parts, toolOutputPart{kind: toolPartRaw, raw: string(item)})
+			continue
+		}
+		switch p.Type {
+		case "text", "input_text", "output_text":
+			parts = append(parts, toolOutputPart{kind: toolPartText, text: p.Text})
+		case "image_url", "input_image":
+			url := strings.TrimSpace(toolOutputImageURL(p.ImageURL))
+			detail := p.Detail // input_image carries detail at the top level
+			if p.Type == "image_url" {
+				var field struct {
+					Detail string `json:"detail"`
+				}
+				_ = json.Unmarshal(p.ImageURL, &field) // cc-style object fields
+				detail = field.Detail
+			}
+			hasImage = true
+			parts = append(parts, toolOutputPart{
+				kind: toolPartImage, imageURL: url, detail: detail, raw: string(item),
+			})
+		default:
+			parts = append(parts, toolOutputPart{kind: toolPartRaw, raw: string(item)})
+		}
+	}
+	return parts, hasImage
+}
+
+// toolOutputImageURL accepts the string image_url spellings
+// ({"type":"input_image","image_url":"https://…"}) and the cc-style
+// object spelling ({"type":"image_url","image_url":{"url":"…"}}).
+func toolOutputImageURL(field json.RawMessage) string {
+	var s string
+	if json.Unmarshal(field, &s) == nil {
+		return s
+	}
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal(field, &obj) == nil {
+		return obj.URL
+	}
+	return ""
+}
+
+// FunctionCallOutputImageParts returns the Chat Completions content-parts
+// array for a tool output carrying image parts, or nil when the output
+// stays on the text-flattening path.
+func FunctionCallOutputImageParts(raw json.RawMessage) []map[string]any {
+	items, hasImage := decodeToolOutputItems(raw)
+	if !hasImage {
+		return nil
+	}
+	var out []map[string]any
+	for _, p := range items {
+		switch p.kind {
+		case toolPartImage:
+			if p.imageURL == "" {
+				out = append(out, map[string]any{"type": "text", "text": p.raw})
+				continue
+			}
+			iu := map[string]any{"url": p.imageURL}
+			if p.detail != "" {
+				iu["detail"] = p.detail
+			}
+			out = append(out, map[string]any{"type": "image_url", "image_url": iu})
+		case toolPartRaw:
+			out = append(out, map[string]any{"type": "text", "text": p.raw})
+		default:
+			out = append(out, map[string]any{"type": "text", "text": p.text})
+		}
+	}
+	return out
+}
+
+// FunctionCallOutputImageBlocks is the Claude Messages twin: text parts
+// become text blocks and image parts become image blocks with a url
+// source, or a base64 source when the URL is a data: URI (media type
+// defaulting to application/octet-stream, as the host does).
+func FunctionCallOutputImageBlocks(raw json.RawMessage) []map[string]any {
+	items, hasImage := decodeToolOutputItems(raw)
+	if !hasImage {
+		return nil
+	}
+	var out []map[string]any
+	for _, p := range items {
+		switch p.kind {
+		case toolPartImage:
+			if p.imageURL == "" {
+				out = append(out, map[string]any{"type": "text", "text": p.raw})
+				continue
+			}
+			if strings.HasPrefix(p.imageURL, "data:") {
+				media, data, ok := strings.Cut(strings.TrimPrefix(p.imageURL, "data:"), ";base64,")
+				if ok && data != "" {
+					if media == "" {
+						media = "application/octet-stream"
+					}
+					out = append(out, map[string]any{"type": "image", "source": map[string]any{
+						"type": "base64", "media_type": media, "data": data,
+					}})
+					continue
+				}
+			}
+			out = append(out, map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": p.imageURL}})
+		case toolPartRaw:
+			out = append(out, map[string]any{"type": "text", "text": p.raw})
+		default:
+			out = append(out, map[string]any{"type": "text", "text": p.text})
+		}
+	}
+	return out
 }
 
 // ToolResultText flattens Claude tool_result content (JSON string or text
@@ -1081,18 +1246,25 @@ func (e ResponsesEventEmitter) Completed(status string, usage ResponsesUsage, ou
 	})
 }
 
-// RedactedSnippet bearer-redacts and truncates a payload snippet for error
-// messages — never an upstream body echo (FR-011).
+// RedactedSnippet bearer-redacts and bounds a payload snippet for error
+// messages — never an upstream body echo (FR-011). Redaction (tokens, keys,
+// query-string credentials) always applies first, so a snippet-cut never
+// slices a secret in half. The length bound matches snippetBound (4 KiB),
+// not the legacy 80-char cap: upstream validation errors carry their ONLY
+// diagnostic in the tail (the list of missing tool_call_ids, the violated
+// constraint after "must ..."), and a short cap amputated it. The user
+// requested this widening (Nov 2026); the redaction boundary itself is
+// unchanged.
 func RedactedSnippet(s string) string {
 	s = errclass.Redact(s)
-	if len(s) > 80 {
-		return s[:80] + "..."
+	if len(s) > snippetBound {
+		return s[:snippetBound] + "..."
 	}
 	return s
 }
 
 // snippetBound bounds redaction work: only the head of an oversized error
-// body can reach the 80-char snippet, so every upstream >=400 site
+// body can reach the snippet, so every upstream >=400 site
 // truncates to this size before scanning (FR-011).
 const snippetBound = 4096
 
@@ -1112,6 +1284,25 @@ func isCloudflareChallengeText(message string) bool {
 		strings.Contains(lower, "attention required")
 }
 
+// isContextOverflowText reports whether an upstream error message carries
+// context/token-limit wording. The vocabulary mirrors the host's Codex
+// terminal classifier ("context length", "context window", "too many
+// tokens", "maximum context") plus the two shapes observed beyond it: the
+// CommandCode gateway's "exceeded model token limit" and Anthropic's
+// "prompt is too long". The classifier only stamps the standard
+// "context_length_exceeded" code when this matches; message text is never
+// rewritten.
+func isContextOverflowText(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "exceeded model token limit") ||
+		strings.Contains(lower, "context length") ||
+		strings.Contains(lower, "context_length") ||
+		strings.Contains(lower, "context window") ||
+		strings.Contains(lower, "too many tokens") ||
+		strings.Contains(lower, "maximum context") ||
+		strings.Contains(lower, "prompt is too long")
+}
+
 // UpstreamStatusError classifies an upstream >=400 response body into one
 // kernel used by every adapter and the executor: the body is truncated to
 // its head before redacted-snippet extraction, then classified per §7 via
@@ -1123,10 +1314,44 @@ func UpstreamStatusError(status int, body []byte) *errclass.Error {
 	}
 	code, message := upstreamErrorDetails(body)
 	if message == "" {
-		message = string(body)
+		// Non-JSON failure bodies (observed: Cloudflare HTML error pages,
+		// e.g. 503 error 1102 "Worker exceeded resource limits" from
+		// api.commandcode.ai) would otherwise forward the truncated page
+		// markup as the message; the page title is the human-readable
+		// summary the page itself offers. Challenge pages are exempt —
+		// their classification depends on markup vocabulary (challenge
+		// platform markers) that a clean title would strip, so those keep
+		// the raw-body path.
+		if title, ok := htmlErrorPageTitle(body); ok && !isCloudflareChallengeText(string(body)) {
+			message = title
+		} else {
+			message = string(body)
+		}
 	}
 	return ClassifyUpstreamError(status, code, message)
 }
+
+// htmlErrorPageTitle extracts the <title> from an HTML error page when the
+// body carries one; okSlim — ok — is false for anything that does not look
+// like markup, so JSON bodies and plain text keep the raw fallback.
+func htmlErrorPageTitle(body []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return "", false
+	}
+	m := htmlTitleRe.FindSubmatch(trimmed)
+	if m == nil {
+		return "", false
+	}
+	title := strings.TrimSpace(string(m[1]))
+	if title == "" {
+		return "", false
+	}
+	return title, true
+}
+
+// htmlTitleRe matches the <title> element of an HTML error page.
+var htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // ClassifyUpstreamError classifies an upstream protocol error while retaining
 // a safe provider code for the executor envelope.
@@ -1140,8 +1365,8 @@ func ClassifyUpstreamError(status int, code, message string) *errclass.Error {
 	// challenges (isCloudflareChallengeResultError) into its short-backoff
 	// cooldown branch, but only when the message carries its vocabulary —
 	// and a challenge page puts its markers ("Just a moment...",
-	// "challenge-platform") deep in the HTML, past the 80-char redacted
-	// snippet. Inspect the FULL upstream message here (classification is
+	// "challenge-platform") deep in the HTML, past any snippet window. Inspect
+	// the FULL upstream message here (classification is
 	// the only boundary that still holds it), then prefix the host phrase
 	// onto the snippet without widening it (FR-011). Plain 403s keep the
 	// default auth-failure treatment.
@@ -1150,6 +1375,18 @@ func ClassifyUpstreamError(status int, code, message string) *errclass.Error {
 		e.Class = errclass.ClassUpstream
 		e.Retryable = true
 		e.Message = "cloudflare challenge: " + e.Message
+	}
+	// Context-overflow recognition (host parity: the Codex executor's
+	// terminal classifier maps the same vocabulary to its semantic
+	// "context_too_large" code): the upstream's overflow wording varies by
+	// provider and the observed CommandCode shape carries no code at all,
+	// so the plugin stamps the standard OpenAI "context_length_exceeded"
+	// code onto the envelope — clients key on it to trigger compaction
+	// instead of surfacing a dead-end 400. The message text is preserved
+	// verbatim and the failure stays non-retryable: retrying or rotating
+	// credentials cannot shrink a conversation.
+	if isContextOverflowText(message) {
+		e.UpstreamCode = "context_length_exceeded"
 	}
 	// Billing exhaustion (FR-billing): any 400 whose message carries the
 	// "insufficient credits" billing wording is re-exposed as 402 — the status
@@ -1325,8 +1562,19 @@ func CCUsageFrom(promptTokens, completionTokens int64, details UsageDetails) map
 		"completion_tokens": completionTokens,
 		"total_tokens":      promptTokens + completionTokens,
 	}
-	if details.CachedTokens != nil {
-		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": *details.CachedTokens}
+	if details.CachedTokens != nil || details.CacheWriteTokens != nil {
+		promptDetails := map[string]any{}
+		if details.CachedTokens != nil {
+			promptDetails["cached_tokens"] = *details.CachedTokens
+		}
+		if details.CacheWriteTokens != nil {
+			// Mirrors the host's cc usage parser
+			// (prompt_tokens_details.cache_creation_tokens), so plugin-carried
+			// upstream cache-write tokens survive into usage records instead of
+			// being dropped at the cc boundary.
+			promptDetails["cache_creation_tokens"] = *details.CacheWriteTokens
+		}
+		usage["prompt_tokens_details"] = promptDetails
 	}
 	if details.ReasoningTokens != nil {
 		usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": *details.ReasoningTokens}

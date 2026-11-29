@@ -79,6 +79,75 @@ func clampToSupported(level string, supported []string) string {
 	return CanonicalLevels[bestIdx]
 }
 
+// UpstreamChatEffort translates an effort value into the CommandCode Chat
+// Completions vocabulary, whose reasoning_effort enum is fixed to
+// off|low|medium|high|xhigh|max, with "off" additionally model-gated: only
+// models that can turn thinking off accept it (upstream 400 "Model ... does
+// not support reasoning_effort \"off\""). The off state therefore emits
+// "off" only when the model's capability says it can turn thinking off
+// (ZeroAllowed, or an explicit "none"/"off" member in declared levels);
+// when the capability is unknown or excludes the off state, the weakest
+// enabled level "low" stands in — the same off-state-unrepresentable policy
+// BudgetFromEffort applies for budget-taking upstreams. OpenAI's "minimal"
+// maps to "low" as well, and "auto" is unrepresentable — callers omit the
+// field instead (auto means the model default). Unknown values pass
+// through verbatim: the upstream remains the authority for values outside
+// this table.
+//
+// Boundary note: only the Chat-Completions upstream speaks this vocabulary;
+// the Messages-route callers that convert efforts into budget_tokens
+// (BudgetFromEffort) must not run values through it.
+func UpstreamChatEffort(effort string, ts *pluginapi.ThinkingSupport) (string, bool) {
+	switch effort {
+	case "", "auto":
+		return "", false
+	case "none", "off":
+		if declared(ts) && offStateRepresentable(ts) {
+			return "off", true
+		}
+		return "low", true
+	case "minimal":
+		return "low", true
+	default:
+		return effort, true
+	}
+}
+
+// declared reports whether the model carries a real capability declaration
+// (mirrors thinking.Declared's semantics without exporting it here).
+func declared(ts *pluginapi.ThinkingSupport) bool {
+	if ts == nil {
+		return false
+	}
+	if ts.ZeroAllowed || ts.DynamicAllowed || ts.Min > 0 || ts.Max > 0 {
+		return true
+	}
+	for _, l := range ts.Levels {
+		if slices.Contains(CanonicalLevels, strings.ToLower(strings.TrimSpace(l))) {
+			return true
+		}
+	}
+	return false
+}
+
+// offStateRepresentable reports whether the declared capability admits the
+// thinking-off state: ZeroAllowed, or an explicit "none"/"off" member.
+func offStateRepresentable(ts *pluginapi.ThinkingSupport) bool {
+	if ts == nil {
+		return false
+	}
+	if ts.ZeroAllowed {
+		return true
+	}
+	for _, l := range ts.Levels {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "none", "off":
+			return true
+		}
+	}
+	return false
+}
+
 // EffortFromBudget converts an Anthropic-style thinking budget into the best
 // matching effort level for ts (FR-005).
 //
@@ -197,6 +266,11 @@ func BudgetFromEffort(effort string, ts *pluginapi.ThinkingSupport) (int64, bool
 // unchanged (CommandCode publishes no thinking metadata at all).
 func ValidateEffort(effort string, ts *pluginapi.ThinkingSupport) *errclass.Error {
 	e := strings.ToLower(strings.TrimSpace(effort))
+	// "off" is the upstream spelling of the canonical "none" state
+	// (CommandCode vocabulary); declared metadata may use either.
+	if e == "off" {
+		e = "none"
+	}
 	if e == "" {
 		return UnsupportedEffort(effort)
 	}
@@ -242,7 +316,11 @@ func SupportedLevels(ts *pluginapi.ThinkingSupport) []string {
 	var out []string
 	for _, canon := range CanonicalLevels {
 		for _, l := range ts.Levels {
-			if strings.EqualFold(strings.TrimSpace(l), canon) {
+			// "off" is the upstream's spelling of the canonical "none"
+			// state (CommandCode vocabulary); declared metadata may use
+			// either, so the alias folds into "none".
+			if strings.EqualFold(strings.TrimSpace(l), canon) ||
+				(canon == "none" && strings.EqualFold(strings.TrimSpace(l), "off")) {
 				out = append(out, canon)
 				break
 			}

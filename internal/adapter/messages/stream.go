@@ -175,7 +175,11 @@ func (sc *StreamConverter) validateTools() (bool, *errclass.Error) {
 			if json.Unmarshal([]byte(raw), &v) != nil {
 				// TEMP DIAGNOSTIC: identify the offending accumulated args.
 				dumpBadTools("msg_done", sc.stopReason, sc)
-				return false, errclass.Translation("Messages tool arguments were incomplete at stream completion")
+				// The upstream stopped with unparseable tool_use
+				// arguments — upstream fault, never a translation failure
+				// (host apply_patch precedent: 502 retryable).
+				return false, errclass.UpstreamFallback(fmt.Sprintf(
+					"Messages tool arguments were incomplete at stream completion (upstream stop_reason %q)", sc.stopReason))
 			}
 		}
 	}
@@ -260,6 +264,35 @@ type usageCounts struct {
 	OutputTokens  float64  `json:"output_tokens"`
 	CacheRead     *float64 `json:"cache_read_input_tokens"`
 	CacheCreation *float64 `json:"cache_creation_input_tokens"`
+	// CacheCreationObject mirrors the Anthropic TTL breakdown
+	// (usage.cache_creation.{ephemeral_5m,ephemeral_1h}_input_tokens).
+	// It fills in cache-write tokens when the legacy scalar is absent,
+	// matching the host CPA ≥8.1.1 parser.
+	CacheCreationObject *cacheCreationTTL `json:"cache_creation"`
+}
+
+type cacheCreationTTL struct {
+	Ephemeral5m *float64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h *float64 `json:"ephemeral_1h_input_tokens"`
+}
+
+// writeTokens resolves the cache-write count: the legacy scalar is
+// authoritative; the TTL object only fills the scalar's absence.
+func (u usageCounts) writeTokens() *float64 {
+	if u.CacheCreation != nil {
+		return u.CacheCreation
+	}
+	if c := u.CacheCreationObject; c != nil && (c.Ephemeral5m != nil || c.Ephemeral1h != nil) {
+		sum := 0.0
+		if c.Ephemeral5m != nil {
+			sum += *c.Ephemeral5m
+		}
+		if c.Ephemeral1h != nil {
+			sum += *c.Ephemeral1h
+		}
+		return &sum
+	}
+	return nil
 }
 
 // dispatchClaude passes event blocks through verbatim; an in-stream error
@@ -582,7 +615,7 @@ func (sc *StreamConverter) emitChunk(events *[][]byte, delta map[string]any, fin
 	var usage map[string]any
 	if withUsage {
 		usage = shared.CCUsageFrom(sc.promptTokens+valueOrZero(sc.cacheRead)+valueOrZero(sc.cacheCreation), sc.completionTokens,
-			shared.UsageDetails{CachedTokens: sc.cacheRead})
+			shared.UsageDetails{CachedTokens: sc.cacheRead, CacheWriteTokens: sc.cacheCreation})
 	}
 	*events = append(*events, b.Finish(finish, usage))
 }
@@ -592,8 +625,8 @@ func (sc *StreamConverter) captureCache(u usageCounts) {
 		v := int64(*u.CacheRead)
 		sc.cacheRead = &v
 	}
-	if u.CacheCreation != nil {
-		v := int64(*u.CacheCreation)
+	if write := u.writeTokens(); write != nil {
+		v := int64(*write)
 		sc.cacheCreation = &v
 	}
 }

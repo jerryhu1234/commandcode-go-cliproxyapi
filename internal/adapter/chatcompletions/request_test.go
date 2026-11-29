@@ -239,7 +239,7 @@ func TestBuildRequestThinkingEffort(t *testing.T) {
 		}, 60000, "xhigh"},
 		{"zero allowed picks none", &pluginapi.ThinkingSupport{
 			ZeroAllowed: true, Levels: []string{"none", "low", "high"},
-		}, 0, "none"},
+		}, 0, "off"},
 		{"zero allowed without none falls to lowest", &pluginapi.ThinkingSupport{
 			ZeroAllowed: true, Levels: []string{"low", "high"},
 		}, 0, "low"},
@@ -284,8 +284,11 @@ func TestBuildRequestClaude(t *testing.T) {
 		t.Fatalf("stop wrong: %v", m["stop"])
 	}
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	// The history ends with an unanswered tool_use (t2): the repair
+	// synthesizes its result, because upstream rejects an assistant turn
+	// whose tool_calls are not all responded to.
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	sys := msgs[0].(map[string]any)
 	if sys["role"] != "system" || sys["content"] != "sys" {
@@ -339,8 +342,10 @@ func TestBuildRequestClaudeEmptyToolSchema(t *testing.T) {
 	if fmt.Sprint(fn["parameters"]) != "map[properties:map[] type:object]" {
 		t.Fatalf("schema default missing: %v", fn)
 	}
-	if msgs := m["messages"].([]any); len(msgs) != 0 {
-		t.Fatalf("null content must not produce messages: %v", msgs)
+	if msgs := m["messages"].([]any); len(msgs) != 1 {
+		t.Fatalf("want the placeholder user turn for the contentless history: %v", msgs)
+	} else if msgs[0].(map[string]any)["content"] != emptyHistoryPlaceholder {
+		t.Fatalf("placeholder content wrong: %v", msgs[0])
 	}
 }
 
@@ -450,11 +455,11 @@ func TestBuildRequestClaudeVariants(t *testing.T) {
 		}
 	})
 	t.Run("thinking-only assistant dropped", func(t *testing.T) {
+		// The turn itself contributes no message; an otherwise-empty
+		// history gains the placeholder user turn from the minItems guard.
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("thinking-only assistant not dropped: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	// FR-005 omission policy parity: redacted_thinking is encrypted
 	// reasoning metadata with no Chat Completions representable payload —
@@ -473,18 +478,28 @@ func TestBuildRequestClaudeVariants(t *testing.T) {
 		}
 	})
 	t.Run("redacted_thinking-only assistant dropped", func(t *testing.T) {
+		// The turn itself has no representable payload and contributes no
+		// message; an otherwise-empty history gains the placeholder user
+		// turn from the minItems guard instead of "messages": [].
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"x"}]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("redacted_thinking-only assistant not dropped: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("tool_result without content", func(t *testing.T) {
+		// An orphan tool_result (its tool_use_id answers no assistant
+		// tool_use in the history) cannot keep role:"tool": upstream
+		// resolves a tool message's name through the assistant tool_calls
+		// and rejects it ("tool message needs a resolvable tool name").
+		// The repair folds it into a user message with the empty-result
+		// marker so the output text still rides along.
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
-		if tool["role"] != "tool" || tool["tool_call_id"] != "t9" || tool["content"] != "" {
-			t.Fatalf("contentless tool_result wrong: %v", tool)
+		folded := m["messages"].([]any)[0].(map[string]any)
+		if folded["role"] != "user" {
+			t.Fatalf("orphan contentless tool_result kept as tool: %v", folded)
+		}
+		if folded["content"] != "Tool result was empty." {
+			t.Fatalf("contentless fold marker wrong: %v", folded)
 		}
 	})
 	t.Run("tool_result block array content", func(t *testing.T) {
@@ -517,6 +532,7 @@ func TestBuildRequestResponses(t *testing.T) {
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},
 			{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"x\":1}"},
 			{"type":"function_call","call_id":"c2","name":"g","arguments":""},
+			{"type":"function_call_output","call_id":"c2","output":"done"},
 			{"type":"function_call_output","call_id":"c1","output":"ok"},
 			{"type":"reasoning","summary":[]}
 		],
@@ -528,8 +544,8 @@ func TestBuildRequestResponses(t *testing.T) {
 		t.Fatalf("envelope fields wrong: %v", m)
 	}
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	if m0 := msgs[0].(map[string]any); m0["role"] != "system" || m0["content"] != "be nice" {
 		t.Fatalf("instructions message wrong: %v", m0)
@@ -556,7 +572,7 @@ func TestBuildRequestResponses(t *testing.T) {
 	if calls[1].(map[string]any)["function"].(map[string]any)["arguments"] != "{}" {
 		t.Fatalf("empty arguments not defaulted: %v", calls[1])
 	}
-	outMsg := msgs[5].(map[string]any)
+	outMsg := msgs[6].(map[string]any)
 	if outMsg["role"] != "tool" || outMsg["tool_call_id"] != "c1" || outMsg["content"] != "ok" {
 		t.Fatalf("function_call_output wrong: %v", outMsg)
 	}
@@ -569,16 +585,15 @@ func TestBuildRequestResponses(t *testing.T) {
 
 func TestBuildRequestResponsesVariants(t *testing.T) {
 	t.Run("empty string input yields no messages", func(t *testing.T) {
+		// Empty input translates to no messages; the minItems guard
+		// substitutes the placeholder user turn so upstream never sees
+		// "messages": [] (it 400s that shape).
 		m := mustBuild(t, "openai-response", `{"input":""}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("unexpected messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("no input and no instructions", func(t *testing.T) {
 		m := mustBuild(t, "openai-response", `{}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("unexpected messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("string input becomes user message", func(t *testing.T) {
 		m := mustBuild(t, "openai-response", `{"input":"hi"}`, nil)
@@ -589,8 +604,8 @@ func TestBuildRequestResponsesVariants(t *testing.T) {
 	})
 	t.Run("function_call_output array of input_text joins", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
-			`{"input":[{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
+			`{"input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
+		tool := m["messages"].([]any)[1].(map[string]any)
 		if tool["role"] != "tool" || tool["tool_call_id"] != "c1" || tool["content"] != "ab" {
 			t.Fatalf("array output not flattened: %v", tool)
 		}
@@ -638,25 +653,22 @@ func TestBuildRequestResponsesVariants(t *testing.T) {
 		}
 	})
 	t.Run("null message content skipped", func(t *testing.T) {
+		// Contentless messages contribute nothing to the translation; when
+		// that empties the whole history the minItems guard synthesizes the
+		// placeholder user turn instead of handing upstream "messages": [].
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":null},{"type":"message","role":"system","content":null}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("null content produced messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("empty string content skipped", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":""}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("empty content produced messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("empty parts array skipped", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":[]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("empty parts produced messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("system text parts joined", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
@@ -889,5 +901,96 @@ func TestMalformedToolChoiceRejected(t *testing.T) {
 		if eErr == nil || !strings.Contains(eErr.Message, "malformed tool_choice") {
 			t.Fatalf("%s: err = %+v", format, eErr)
 		}
+	}
+}
+
+// Host parity for tool-output image parts (the routine Codex view_image
+// shape): the host's own Responses→Chat translator maps image parts onto
+// cc image_url content parts (chatToolOutputContentPart + fallback),
+// while the plugin used to 400 "function_call_output carries text only"
+// — bricking the thread once a client had viewed an image, because every
+// replay carries the part again.
+func TestBuildRequestResponsesToolOutputImageParts(t *testing.T) {
+	body := `{"input":[
+		{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[
+			{"type":"input_text","text":"screenshot"},
+			{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},
+		{"type":"function_call_output","call_id":"c2","output":[
+			{"type":"input_text","text":"a"},{"type":"output_text","text":"b"}]},
+		{"type":"function_call_output","call_id":"c3","output":"plain"}],
+		"tools":[{"type":"function","name":"view_image","parameters":{"type":"object"}}]}`
+	m := mustBuild(t, "openai-response", body, nil)
+	msgs := m["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("want 4 messages, got %d: %v", len(msgs), msgs)
+	}
+	// image array → typed cc parts array
+	tool := msgs[1].(map[string]any)
+	if tool["role"] != "tool" || tool["tool_call_id"] != "c1" {
+		t.Fatalf("tool message wrong: %v", tool)
+	}
+	parts, ok := tool["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("image tool content = %v, want a 2-part array", tool["content"])
+	}
+	if p0 := parts[0].(map[string]any); p0["type"] != "text" || p0["text"] != "screenshot" {
+		t.Fatalf("text part = %v", parts[0])
+	}
+	img, ok := parts[1].(map[string]any)["image_url"].(map[string]any)
+	if !ok || img["url"] != "data:image/png;base64,QUJD" {
+		t.Fatalf("image part = %v", parts[1])
+	}
+	// text-only array keeps the joined-string path
+	if c2 := msgs[2].(map[string]any)["content"]; c2 != "ab" {
+		t.Fatalf("text-only tool content = %v, want joined string", c2)
+	}
+	// string output keeps the string path
+	if c3 := msgs[3].(map[string]any)["content"]; c3 != "plain" {
+		t.Fatalf("string tool content = %v", c3)
+	}
+}
+
+// More host-parity corners of the same kernel: a cc-style image_url part
+// carries its url/detail object fields through; a stringified structured
+// output resolves before the image scan (the host parses a string output
+// into its array before hasChatToolOutputImagePart); an image part with
+// no usable URL falls back to its raw JSON as a text part
+// (chatToolOutputFallbackPart), never a 400.
+func TestBuildRequestResponsesToolOutputImageCorners(t *testing.T) {
+	buildToolImg := func(t *testing.T, output string) []any {
+		t.Helper()
+		body := `{"input":[
+			{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},
+			{"type":"function_call_output","call_id":"c1","output":` + output + `}],
+			"tools":[{"type":"function","name":"view_image","parameters":{"type":"object"}}]}`
+		m := mustBuild(t, "openai-response", body, nil)
+		c := m["messages"].([]any)[1].(map[string]any)["content"]
+		if _, ok := c.([]any); !ok {
+			return nil
+		}
+		return c.([]any)
+	}
+	parts := buildToolImg(t, `[{"type":"image_url","image_url":{"url":"https://x/i.png","detail":"low"}}]`)
+	if len(parts) != 1 {
+		t.Fatalf("image_url part array = %v", parts)
+	}
+	img := parts[0].(map[string]any)["image_url"].(map[string]any)
+	if img["url"] != "https://x/i.png" || img["detail"] != "low" {
+		t.Fatalf("image_url part = %v", parts[0])
+	}
+	parts = buildToolImg(t, `"[{\"type\":\"input_image\",\"image_url\":\"https://x/j.png\"}]"`)
+	if len(parts) != 1 {
+		t.Fatalf("stringified image output = %v, want resolved parts array", parts)
+	}
+	if img := parts[0].(map[string]any)["image_url"].(map[string]any); img["url"] != "https://x/j.png" {
+		t.Fatalf("stringified image part = %v", parts[0])
+	}
+	parts = buildToolImg(t, `[{"type":"input_image"}]`)
+	if len(parts) != 1 {
+		t.Fatalf("url-less image part = %v", parts)
+	}
+	if p := parts[0].(map[string]any); p["type"] != "text" || p["text"] != `{"type":"input_image"}` {
+		t.Fatalf("url-less image fallback = %v", parts[0])
 	}
 }

@@ -316,6 +316,10 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	// TEMP DIAGNOSTIC: apply the tool-args guard dump switch (and turn the
 	// sink back off when reconfigure removes it) with an auto-resolved path.
 	shared.SetToolArgsDump(cfg.DebugToolArgsDump, "")
+	// TEMP DIAGNOSTIC: apply the zero-output guard attribution dump the same
+	// way (zero-output-dump → commandcode-zero-output.log next to the host
+	// binary).
+	shared.SetZeroOutputDump(cfg.ZeroOutputDump, "")
 	m.lifeMu.Lock()
 	defer m.lifeMu.Unlock()
 	debugTrace("lifecycle config_loaded key_count=%d prefix_enabled=%t prefix=%s", len(cfg.APIKeys), cfg.ModelPrefix.Enabled, cfg.ModelPrefix.Value)

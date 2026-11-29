@@ -34,6 +34,25 @@ func TestAuthProviderParseAndRefresh(t *testing.T) {
 	}
 }
 
+func TestAuthProviderDeclaresOAuthAuthKind(t *testing.T) {
+	p := authProvider{}
+	parsed, err := p.ParseAuth(context.Background(), pluginapi.AuthParseRequest{
+		Provider: ProviderID, FileName: "key.json",
+		RawJSON: []byte(`{"type":"commandcode","api_key":"sk-kind-key"}`),
+	})
+	if err != nil || !parsed.Handled {
+		t.Fatalf("parsed auth = %#v, err=%v", parsed, err)
+	}
+	// The host keys provider model aliases (oauth-model-alias UI) off the
+	// credential's auth_kind: apikey-kind credentials resolve to an empty
+	// channel and aliases never apply. CommandCode credentials are API keys
+	// by shape but must surface as oauth-kind so the configured alias
+	// channel ("commandcode") activates end to end.
+	if parsed.Auth.Attributes["auth_kind"] != "oauth" {
+		t.Fatalf("auth_kind attribute = %q, want %q", parsed.Auth.Attributes["auth_kind"], "oauth")
+	}
+}
+
 func TestAuthProviderAliasesAndFilenameFallback(t *testing.T) {
 	p := authProvider{}
 	parsed, err := p.ParseAuth(context.Background(), pluginapi.AuthParseRequest{

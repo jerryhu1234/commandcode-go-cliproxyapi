@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -331,22 +332,58 @@ func classEnvelope(e *errclass.Error) []byte {
 // classEnvelopeWithRetry adds the wire retry hint: RetryAfterSeconds exists
 // in the pluginabi contract and the host's conductor times credential
 // cooldowns from it; older hosts silently ignore it, so nothing depends on
-// its presence. Only the delta-seconds form is parsed (an HTTP-date cannot
-// be interpreted without clock skew risk); values are floored to positive
-// ints and capped at an hour so a buggy upstream cannot pin a credential.
+// its presence. Only the delta-seconds form is parsed from the header (an
+// HTTP-date cannot be interpreted without clock skew risk); when the header
+// is absent, a body message that carries an absolute reset instant
+// (CommandCode plan windows: "Your limit resets at <ISO>") yields the
+// seconds until it — a small skew is tolerable, an already-passed instant
+// yields no hint. Values are floored to positive ints and capped at an hour
+// so a buggy upstream cannot pin a credential.
 func classEnvelopeWithRetry(e *errclass.Error, headers http.Header) []byte {
 	wire := errclass.ToEnvelopeError(e)
+	secs := 0
 	if headers != nil {
-		if secs, err := strconv.Atoi(strings.TrimSpace(headers.Get("Retry-After"))); err == nil && secs > 0 {
-			if secs > 3600 {
-				secs = 3600
-			}
-			wire.RetryAfterSeconds = secs
+		if parsed, err := strconv.Atoi(strings.TrimSpace(headers.Get("Retry-After"))); err == nil && parsed > 0 {
+			secs = parsed
 		}
+	}
+	if secs == 0 {
+		secs = retryAfterFromMessage(e.Message)
+	}
+	if secs > 0 {
+		if secs > 3600 {
+			secs = 3600
+		}
+		wire.RetryAfterSeconds = secs
 	}
 	out, _ := json.Marshal(pluginabi.Envelope{OK: false, Error: &wire})
 	return out
 }
+
+// retryAfterFromMessage extracts "resets at <ISO timestamp>"-style absolute
+// instants from a classified upstream message and converts them into
+// seconds-from-now; 0 when the message carries none or the instant already
+// passed.
+func retryAfterFromMessage(message string) int {
+	m := resetInstantRe.FindStringSubmatch(message)
+	if m == nil {
+		return 0
+	}
+	reset, err := time.Parse(time.RFC3339Nano, m[1])
+	if err != nil {
+		return 0
+	}
+	secs := int(time.Until(reset).Seconds())
+	if secs <= 0 {
+		return 0
+	}
+	return secs
+}
+
+// resetInstantRe matches the absolute reset instant in CommandCode plan
+// window messages: "Your limit resets at 2026-11-29T07:36:53.975Z" (the
+// observed shape) with tolerant whitespace and offset spellings.
+var resetInstantRe = regexp.MustCompile(`(?i)resets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2}))`)
 
 // streamConverter is the common shape of the three adapters' stream
 // converters: feed one upstream SSE chunk, get translated client events.
@@ -548,6 +585,12 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 	// terminated stream that never carried visible output fails retryably so
 	// the host can fail over instead of delivering an empty reply.
 	zeroOutputFail := res.cfg.StreamZeroOutputFail
+	// TEMP DIAGNOSTIC: structural observer for the zero-output attribution
+	// dump; nil (and free) whenever the dump is disabled.
+	var zoObs *shared.ZeroOutputObserver
+	if shared.ZeroOutputDumpEnabled() {
+		zoObs = shared.NewZeroOutputObserver()
+	}
 	sawVisibleOutput := false
 	// Prefetch: one reader goroutine keeps draining the upstream via
 	// StreamRead into a small buffer while the converter/emitter loop works.
@@ -642,6 +685,9 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 		if len(payload) > 0 {
 			chunks++
 		}
+		if zoObs != nil {
+			zoObs.Observe(payload)
+		}
 		if total+bufferedBytes.Load() > res.cfg.MaxResponseBytes {
 			closeStreams(errclass.Redact("stream exceeded max-response-bytes"), nil)
 			logDone("max_bytes", upstreamClosed)
@@ -710,6 +756,12 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 	}
 	if !logged && finishCause == "" && convDone && zeroOutputFail &&
 		lastSnapshot.FinishSeen && !sawVisibleOutput {
+		// TEMP DIAGNOSTIC: record the upstream frame structure that produced
+		// this zero-output stream before the failure is surfaced.
+		if zoObs != nil {
+			dumpZeroOutputRecord(zoObs, res.rec, sourceFormat, downID, streamStart,
+				chunks, total, lastSnapshot, firstDataAt, lastProgressAt)
+		}
 		// Zero-output guard: the upstream asserted its completion terminal
 		// but nothing visible was ever converted. Mirrors the CPA >=8.0.72
 		// zero-output guard (issue #7513): fail retryably (502) instead of
@@ -765,11 +817,55 @@ func (m *Manager) logStreamFinished(route catalog.Route, sourceFormat, cause str
 	if lastProgressAt != nil {
 		fields["last_progress_ms"] = lastProgressAt.Sub(start).Milliseconds()
 	}
+	// Fold the key evidence fields into the MESSAGE itself: some host
+	// versions render only the message and drop the structured fields map,
+	// so cause/chunks must survive that rendering.
+	message := "commandcode stream finished cause=" + cause +
+		" chunks=" + strconv.FormatInt(chunks, 10) +
+		" bytes=" + strconv.FormatInt(total, 10) +
+		" finish_seen=" + strconv.FormatBool(snapshot.FinishSeen)
 	level := "warn"
 	if cause == "terminal" || cause == "eof" || cause == "finish_grace" {
 		level = "info"
 	}
-	_ = m.bridge.Log(level, "commandcode stream finished", fields)
+	_ = m.bridge.Log(level, message, fields)
+}
+
+// dumpZeroOutputRecord appends one structural JSON record for a fired
+// zero-output guard: counters (field presence, usage completion tokens) and
+// the trailing frame shapes from the observer, plus request metadata — never
+// payload content (FR-011).
+func dumpZeroOutputRecord(obs *shared.ZeroOutputObserver, rec catalog.ModelRecord, sourceFormat, downStreamID string, streamStart time.Time, chunks, total int64, snapshot shared.StreamSnapshot, firstDataAt, lastProgressAt *time.Time) {
+	record := map[string]any{
+		"ts":             time.Now().Format(time.RFC3339Nano),
+		"cause":          "zero_output",
+		"downstream":     downStreamID,
+		"source_format":  sourceFormat,
+		"model":          rec.PublicID,
+		"upstream_model": rec.UpstreamID,
+		"route":          string(rec.Protocol),
+		"duration_ms":    time.Since(streamStart).Milliseconds(),
+		"chunks":         chunks,
+		"bytes":          total,
+		"upstream_bytes": obs.Bytes(),
+		"frames":         obs.Frames(),
+		"finish_seen":    snapshot.FinishSeen,
+		"done_seen":      snapshot.DoneSeen,
+		"terminal_kind":  snapshot.TerminalKind,
+		"counters":       obs.AllCounters(),
+		"shapes":         obs.LastShapes(shared.ZeroOutputRingCapacity()),
+	}
+	if firstDataAt != nil {
+		record["first_data_ms"] = firstDataAt.Sub(streamStart).Milliseconds()
+	}
+	if lastProgressAt != nil {
+		record["last_progress_ms"] = lastProgressAt.Sub(streamStart).Milliseconds()
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		return
+	}
+	shared.AppendZeroOutputDump(string(line) + "\n")
 }
 
 // emitAll feeds converted events downstream. When batch is set (gated on the

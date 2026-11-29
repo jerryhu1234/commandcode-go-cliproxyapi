@@ -34,9 +34,10 @@ func TestConvertNonStreamStatusErrors(t *testing.T) {
 		}
 	}
 
-	// Long bodies are bounded to a redacted snippet, never echoed whole.
+	// Bounded-length bodies are preserved whole (the tail carries the
+	// diagnostic); only the 4 KiB bound truncates — never echoed whole.
 	_, eErr := ConvertNonStreamResponse("claude", 500, []byte(`{"error":"`+strings.Repeat("y", 200)+`"}`))
-	if eErr == nil || !strings.HasSuffix(eErr.Message, "...") || len(eErr.Message) > 83 {
+	if eErr == nil || len(eErr.Message) == 0 || len(eErr.Message) > 4096 {
 		t.Fatalf("upstream body not bounded: %q", eErr.Message)
 	}
 }

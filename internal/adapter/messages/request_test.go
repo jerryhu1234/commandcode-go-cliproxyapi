@@ -921,3 +921,46 @@ func TestParallelFalseNoneStillUnsupported(t *testing.T) { // row 7
 		t.Fatalf("err = %v", eErr)
 	}
 }
+
+// Host parity twin (Responses→Claude translator): a tool_result output
+// array with image parts becomes Claude content blocks — text part →
+// text block, input_image with a data: URL → base64 image source, with
+// an https URL → url image source — where the plugin used to 400
+// "function_call_output carries text only".
+func TestResponsesToolResultImageBlocks(t *testing.T) {
+	m, eErr := respReq(t, `{"input":[
+		{"type":"function_call","call_id":"fc_1","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"fc_1","output":[
+			{"type":"input_text","text":"shot"},
+			{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}]}`)
+	if eErr != nil {
+		t.Fatalf("build: %v", eErr)
+	}
+	out := m["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)
+	if out["type"] != "tool_result" || out["tool_use_id"] != "fc_1" {
+		t.Fatalf("tool_result block = %v", out)
+	}
+	blocks, ok := out["content"].([]any)
+	if !ok || len(blocks) != 2 {
+		t.Fatalf("tool_result content = %v, want a 2-block array", out["content"])
+	}
+	if b0 := blocks[0].(map[string]any); b0["type"] != "text" || b0["text"] != "shot" {
+		t.Fatalf("text block = %v", blocks[0])
+	}
+	src, ok := blocks[1].(map[string]any)["source"].(map[string]any)
+	if !ok || src["type"] != "base64" || src["media_type"] != "image/png" || src["data"] != "QUJD" {
+		t.Fatalf("data-URI image block = %v", blocks[1])
+	}
+	url, eErr := respReq(t, `{"input":[
+		{"type":"function_call","call_id":"fc_2","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"fc_2","output":[
+			{"type":"input_image","image_url":"https://x/i.png"}]}]}`)
+	if eErr != nil {
+		t.Fatalf("url build: %v", eErr)
+	}
+	outURL := url["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+	srcURL, ok := outURL["source"].(map[string]any)
+	if !ok || srcURL["type"] != "url" || srcURL["url"] != "https://x/i.png" {
+		t.Fatalf("url image block = %v", outURL)
+	}
+}

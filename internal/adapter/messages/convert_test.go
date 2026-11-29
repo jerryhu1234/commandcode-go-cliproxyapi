@@ -31,16 +31,17 @@ func TestConvertMessagesStatusErrors(t *testing.T) {
 		t.Fatalf("status error leaks body: %q", eErr.Message)
 	}
 
-	// Long bodies are bounded to a redacted snippet, never echoed whole.
+	// Bounded-length bodies pass through whole (the tail carries the
+	// diagnostic); only the bound truncates.
 	_, eErr = ConvertNonStreamResponse("openai", 500, []byte(strings.Repeat("x", 200)))
-	if eErr == nil || !strings.HasSuffix(eErr.Message, "...") || len(eErr.Message) > 83 {
-		t.Fatalf("upstream body not bounded: %q", eErr.Message)
+	if eErr == nil || eErr.Message != strings.Repeat("x", 200) {
+		t.Fatalf("bounded upstream body not preserved: %q", eErr.Message)
 	}
 
 	// Redaction work is bounded: bodies beyond 4096 bytes are truncated
 	// before snippet extraction, so the message stays snippet-sized.
 	_, eErr = ConvertNonStreamResponse("openai", 500, []byte(strings.Repeat("x", 1<<20)))
-	if eErr == nil || len(eErr.Message) > 83 {
+	if eErr == nil || len(eErr.Message) > 4096 {
 		t.Fatalf("oversized upstream body not bounded: len = %d", len(eErr.Message))
 	}
 }
@@ -444,6 +445,59 @@ func TestConvertMessagesCacheUsageDetails(t *testing.T) {
 		}
 		if format == "openai-response" && (u["input_tokens_details"].(map[string]any)["cached_tokens"] != float64(3) || u["input_tokens_details"].(map[string]any)["cache_write_tokens"] != float64(1)) {
 			t.Fatalf("responses details = %v", u)
+		}
+		if format == "openai" && u["prompt_tokens_details"].(map[string]any)["cache_creation_tokens"] != float64(1) {
+			t.Fatalf("cc cache write details = %v", u)
+		}
+	}
+}
+
+func TestConvertMessagesCacheCreationObjectFallback(t *testing.T) {
+	// Upstream may omit the legacy scalar and report only the TTL object
+	// (the shape the host CPA ≥8.1.1 parses); the converter must not lose
+	// cache-write tokens in that case.
+	body := `{"id":"m","model":"m","content":[{"type":"text","text":"x"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":3}}}`
+	for _, format := range []string{"openai", "openai-response"} {
+		out, eErr := ConvertNonStreamResponse(format, 200, []byte(body))
+		if eErr != nil {
+			t.Fatalf("%s: %v", format, eErr)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatal(err)
+		}
+		u := m["usage"].(map[string]any)
+		if u["prompt_tokens"] != float64(12) && u["input_tokens"] != float64(12) {
+			t.Fatalf("%s input = %v", format, u)
+		}
+		if format == "openai-response" && u["input_tokens_details"].(map[string]any)["cache_write_tokens"] != float64(5) {
+			t.Fatalf("%s responses cache write = %v", format, u)
+		}
+		if format == "openai" && u["prompt_tokens_details"].(map[string]any)["cache_creation_tokens"] != float64(5) {
+			t.Fatalf("%s cc cache write = %v", format, u)
+		}
+	}
+}
+
+func TestConvertMessagesScalarCacheCreationWinsOverObject(t *testing.T) {
+	// When both the legacy scalar and the TTL object are present the scalar is
+	// authoritative (the object only fills the scalar's absence).
+	body := `{"id":"m","model":"m","content":[{"type":"text","text":"x"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":3}}}`
+	for _, format := range []string{"openai", "openai-response"} {
+		out, eErr := ConvertNonStreamResponse(format, 200, []byte(body))
+		if eErr != nil {
+			t.Fatalf("%s: %v", format, eErr)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(out, &m); err != nil {
+			t.Fatal(err)
+		}
+		u := m["usage"].(map[string]any)
+		if u["prompt_tokens"] != float64(14) && u["input_tokens"] != float64(14) {
+			t.Fatalf("%s input = %v", format, u)
+		}
+		if format == "openai-response" && u["input_tokens_details"].(map[string]any)["cache_write_tokens"] != float64(7) {
+			t.Fatalf("%s responses cache write = %v", format, u)
 		}
 	}
 }

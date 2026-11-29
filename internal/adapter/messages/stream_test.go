@@ -169,12 +169,10 @@ func TestStreamMalformedJSONRedactedSnippet(t *testing.T) {
 	if eErr == nil {
 		t.Fatal("want error")
 	}
-	// Shared RedactedSnippet truncates to 80 payload chars + "...".
-	if n := len(eErr.Message) - len("malformed SSE data JSON: "); n > 83 {
+	// Shared RedactedSnippet preserves the whole bounded-length payload
+	// (the tail carries the diagnostic); only >4 KiB input truncates.
+	if n := len(eErr.Message) - len("malformed SSE data JSON: "); n > 4096 {
 		t.Errorf("snippet too long: %d chars in %q", n, eErr.Message)
-	}
-	if !strings.HasSuffix(eErr.Message, "...") {
-		t.Errorf("snippet missing ellipsis: %q", eErr.Message)
 	}
 }
 
@@ -270,6 +268,48 @@ func TestStreamOpenAIUsageDetailsUseTerminalInputSnapshot(t *testing.T) {
 	if usage["prompt_tokens"] != float64(538) || usage["completion_tokens"] != float64(6) ||
 		usage["prompt_tokens_details"].(map[string]any)["cached_tokens"] != float64(128) {
 		t.Fatalf("usage = %v", usage)
+	}
+}
+
+func TestStreamOpenAICacheCreationObjectFallback(t *testing.T) {
+	// The TTL-object-only usage shape (scalar absent) must still contribute
+	// cache-write tokens to the prompt total and the cc details bag.
+	sc := NewStreamConverter("openai")
+	events, _, eErr := feed(t, sc,
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"minimax\",\"usage\":{\"input_tokens\":538,\"cache_read_input_tokens\":0}}}\n\n",
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":410,\"output_tokens\":6,\"cache_read_input_tokens\":128,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":3}}}\n\n",
+	)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	frames := dataFrames(t, events)
+	usage := frames[len(frames)-1]["usage"].(map[string]any)
+	if usage["prompt_tokens"] != float64(543) || usage["completion_tokens"] != float64(6) {
+		t.Fatalf("usage = %v", usage)
+	}
+	details, ok := usage["prompt_tokens_details"].(map[string]any)
+	if !ok || details["cached_tokens"] != float64(128) || details["cache_creation_tokens"] != float64(5) {
+		t.Fatalf("prompt_tokens_details = %v", usage["prompt_tokens_details"])
+	}
+}
+
+func TestStreamOpenAIScalarCacheCreationWinsOverObject(t *testing.T) {
+	sc := NewStreamConverter("openai")
+	events, _, eErr := feed(t, sc,
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"minimax\",\"usage\":{\"input_tokens\":538,\"cache_read_input_tokens\":0}}}\n\n",
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":410,\"output_tokens\":6,\"cache_read_input_tokens\":128,\"cache_creation_input_tokens\":7,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":3}}}\n\n",
+	)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	frames := dataFrames(t, events)
+	usage := frames[len(frames)-1]["usage"].(map[string]any)
+	if usage["prompt_tokens"] != float64(545) {
+		t.Fatalf("usage = %v", usage)
+	}
+	details, ok := usage["prompt_tokens_details"].(map[string]any)
+	if !ok || details["cached_tokens"] != float64(128) || details["cache_creation_tokens"] != float64(7) {
+		t.Fatalf("prompt_tokens_details = %v", usage["prompt_tokens_details"])
 	}
 }
 

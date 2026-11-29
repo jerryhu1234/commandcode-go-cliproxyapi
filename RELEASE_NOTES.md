@@ -1,5 +1,337 @@
 # Release Notes
 
+## Unreleased — Plan-window 429s carry quota semantics and a reset hint
+
+- CommandCode plan usage windows arrive as 429 "You've reached your
+  weekly usage limit for your plan. Your limit resets at <ISO>." Two
+  alignment fixes:
+  - the bounded quota vocabulary now includes "usage limit", so the
+    envelope classifies these as `quota` (a plan quota) instead of a
+    generic rate limit;
+  - the message's absolute reset instant is converted into the wire
+    `retry_after_seconds` hint when the upstream sends no `Retry-After`
+    header — the host's conductor times the credential cooldown from it
+    instead of default-backoff-retrying a multi-day window. A header,
+    when present, still wins; the instant is floored to positive ints
+    and capped at an hour like the header form, and an already-passed
+    instant yields no hint (retry immediately).
+- The 429 status itself is upstream-verbatim: the plugin rewrites a
+  status only for the documented "insufficient credits" 400→402 billing
+  remap, which requires that exact vocabulary.
+
+## Unreleased — Cloudflare HTML error pages get a clean message
+
+- Observed upstream failure: HTTP 503, Cloudflare error 1102 "Worker
+  exceeded resource limits" from api.commandcode.ai. The body is an HTML
+  document with no JSON `error.message`, so the error kernel forwarded
+  the truncated page markup as the message. Non-JSON markup bodies now
+  contribute their page `<title>` as the message instead; challenge
+  pages are exempt — their classification depends on markup vocabulary
+  (challenge-platform markers) a clean title would strip. 5xx semantics
+  (upstream class, retryable) are unchanged.
+
+## Unreleased — Oversized tool schemas slimmed before the size-limited upstream
+
+- The Moonshot-flavored backends behind the CommandCode gateway enforce a
+  hard maximum size on each tool's serialized `function.parameters` schema
+  and reject oversized ones with 400 "tools.function.parameters is not a
+  valid moonshot flavored json schema, details: <At path 'root': schema
+  exceeds maximum allowed size>". Clients routinely exceed it (schemas
+  carried from MCP/tool registries with long descriptions, defaults, and
+  examples). Every CC-body emission point now slims oversized tool
+  schemas at the boundary through one shared pass (`slimToolSchemas` in
+  the Chat-Completions adapter):
+  - stage one compacts whitespace (pretty-printing alone can trip the
+    limit),
+  - stage two strips dispensable metadata (`default`, `examples`,
+    `title`, `$schema`, `$id`, `$comment`) at every level,
+  - stage three strips nested descriptions, keeping the root one,
+  - stage four drops the root description only when nothing else fit.
+  The pass stops as soon as the schema fits (minimal intervention) and
+  never removes structure — properties, required, enums, and constraints
+  stay intact, because a truncated schema would silently change the tool
+  contract; a pathological structure-only schema is sent slimmest, and
+  the tool is never dropped.
+- The upstream limit is undocumented; 8192 serialized bytes is the safe
+  figure the upstream client ecosystem converged on. Schemas under the
+  limit — and any body without tools — keep the byte-identical
+  passthrough (no parse, no rewrite).
+
+## Unreleased — Context-overflow errors carry the standard code
+
+- Upstream context/token-limit rejections ("Your request exceeded model
+  token limit", "context length", "prompt is too long", ...) carry no
+  stable code, so the plugin now stamps the standard OpenAI
+  `context_length_exceeded` code onto the error envelope while keeping
+  the message verbatim — host parity with the Codex executor's terminal
+  classifier, which maps the same vocabulary to its semantic
+  "context_too_large". Clients that key on the standard code can
+  recognize the overflow and compact instead of surfacing a dead-end
+  400; the failure stays non-retryable (rotating credentials cannot
+  shrink a conversation).
+- Overflow itself is not a plugin-side defect: the plugin neither
+  truncates history nor pre-checks token counts (neither does the host);
+  history management is the client's responsibility, driven by the
+  model metadata the plugin already publishes (`context_length`,
+  `max_completion_tokens` per model).
+
+## Unreleased — thinking-off requests respect per-model capability
+
+- The upstream accepts reasoning_effort "off" only on models that can turn
+  thinking off and rejects others with 400 "Model ... does not support
+  reasoning_effort \"off\"". The off-state translation now consults the
+  model's ThinkingSupport declaration (from the CommandCode model list's
+  optional thinking metadata): "off" is emitted only when the capability
+  confirms the model can disable thinking (ZeroAllowed or an explicit
+  "none"/"off" member — "off" is the upstream's spelling of the canonical
+  "none" and is now accepted as an alias throughout the thinking kernel,
+  including ValidateEffort and level filtering). When the capability is
+  unknown or excludes the off state, the request falls back to "low" —
+  the weakest enabled level, matching the host's own policy
+  (internal/thinking/validate.go: "ModeNone for a model that cannot be
+  disabled falls back to the lowest supported level", plus the OpenAI
+  applier's Levels[0] fallback). "low" is always accepted: the upstream
+  error text confirms only "off" is model-gated.
+- The capability-unknown fallback deviates from the host's applier (which
+  omits reasoning_effort entirely for unknown models): omitting hands the
+  decision to the model default — for reasoning models that means thinking
+  stays on, contradicting the client's explicit off request. The upstream
+  enum is known, so "low" is both safe and closer to the intent.
+
+## Unreleased — reasoning_effort translated into the upstream vocabulary
+
+- The upstream CommandCode endpoint validates `reasoning_effort` against
+  the fixed enum `off|low|medium|high|xhigh|max` and rejects other values
+  with 400 "Invalid option: expected one of ...". The plugin's canonical
+  vocabulary and the OpenAI client vocabulary differ, so every emission
+  point into a Chat-Completions body now translates via the new
+  `thinking.UpstreamChatEffort`:
+  - `"none"` → `"off"` (the upstream off-state member),
+  - `"minimal"` (tiny thinking budgets ≤512, OpenAI clients) → `"low"`,
+  - `"auto"` → the field is omitted (auto means the model default),
+  - known members pass through, unknown values stay verbatim so the
+    upstream remains the authority for anything new.
+- Applies on all three inbound legs: the Claude thinking-budget mapping
+  (which could emit `"minimal"` for small budgets), the Responses
+  `reasoning.effort` control, and the Chat-Completions passthrough's
+  top-level `reasoning_effort` (case-folded; non-string values
+  untouched). Supported values keep the byte-identical passthrough.
+
+## Unreleased — Empty translated histories guarded against upstream minItems
+
+- The upstream gateway validates array fields with minItems ≥ 1 and rejects
+  the whole request with 400 "Too small: expected array to have >=1 items"
+  when the translated body carries `"messages": []`. Every inbound leg
+  could produce that shape and now guards it:
+  - Claude leg: an empty `messages` array, or a history whose every message
+    is dropped by translation (thinking-only assistant turns, contentless
+    user turns) gains a synthesized user turn
+    ("The conversation history is empty.").
+  - Responses leg: empty `input` (`""`, `[]`, or all-contentless items)
+    gets the same placeholder turn instead of `"messages": []`.
+  - Chat-Completions passthrough: a client-supplied `"messages": []` (or
+    `null`) is replaced with the placeholder turn; any non-empty history
+    still keeps the byte-identical passthrough.
+- Whitespace-only string input is real content and passes through as a
+  user message unchanged (the guard fires only for genuinely empty
+  histories).
+
+## Unreleased — Unresolvable tool messages repaired on every inbound leg
+
+- The upstream gateway resolves each `role:"tool"` message's tool name
+  through the assistant `tool_calls` and rejects the whole request with
+  400 "Invalid request: tool message needs a resolvable tool name" when
+  the pairing cannot be resolved (empty `tool_call_id`, an output whose
+  id answers no call in the replayed history, or a call left
+  unanswered). The Responses leg already repaired these shapes; the
+  Claude and Chat-Completions legs leaked them through:
+  - `claudeToChat` now runs the same `repairChatToolPairing` policy as
+    the Responses leg: `tool_result` blocks without a `tool_use_id` and
+    orphan/non-adjacent results fold into user text, missing results
+    are synthesized as interrupted-call notes, and adjacent answers
+    keep `role:"tool"`.
+  - The Chat-Completions passthrough (`buildOpenAIRequest`) detects
+    the same violations on the client-supplied history and repairs
+    them in place (generic map transform preserving unknown message
+    fields); well-formed histories keep the byte-identical fast path.
+- Pinned behavior updates: an orphan contentless `tool_result` now
+  folds into a user message with the "Tool result was empty." marker
+  instead of reaching upstream as an unresolvable tool message, and a
+  history ending on an unanswered `tool_use` gains a synthesized
+  result instead of tripping the upstream pairing check.
+
+## Unreleased — CPA 8.1.3 dependency alignment
+
+- Audited the plugin against CPA v8.1.3 (`8cd6817`). No plugin code changes
+  are required: `sdk/pluginabi` and `sdk/pluginapi` are byte-identical to
+  v8.1.1 (schema 10; the plugin's schema-6 registration pin remains
+  accepted), `internal/pluginhost` only gained Windows/CGO build-support
+  files, and the executor-context additions (`UpstreamAttemptModel`)
+  are purely additive. The bulk of the release is host-internal
+  translator work (Antigravity/Gemini OpenAI streaming terminal-frame
+  fixes) and auth-layer refactors that live behind the plugin boundary.
+- `go.mod` bumped to `CLIProxyAPI/v8 v8.1.3`; full test suite green against
+  the new SDK, and the real-host integration harness passed against a
+  v8.1.3 source tree.
+
+## Unreleased — CPA 8.1.1 alignment: cache-creation usage parity + dependency bump
+
+- Audited the plugin against CPA v8.1.1 (pluginabi/pluginapi and pluginhost
+  diffs between v8.0.67 and v8.1.1; the full host-bridge integration harness
+  now runs against the 8.1.1 source tree). Conclusion: the wire contract
+  (schema 6 pin) remains accepted, all host surfaces the plugin drives
+  (executor, auth, quota, management, host callbacks) are unchanged, and the
+  8.1.1 model-registry rework does not require plugin changes — static models
+  no longer register as model clients when AuthProvider is declared, but that
+  is the upstream-intended credential-bound availability model; per-auth
+  publication via `ModelsForAuth` is verified unchanged. Behavior note: models
+  are no longer listed in `/v1/models` before the first credential exists;
+  this matches 8.1.1's "availability remains credential-bound" design.
+- Usage parity with the CPA ≥8.1.1 usage parser:
+  - The Anthropic TTL object `usage.cache_creation`
+    (`ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens`) is now parsed
+    on both the streaming and non-streaming Messages legs and fills in
+    cache-write tokens when the legacy `cache_creation_input_tokens` scalar is
+    absent — matching the host's `parseClaudeCacheCreationNode`. The scalar
+    stays authoritative when both are present.
+  - The Chat-Completions emit path no longer drops cache-write tokens:
+    `CCUsageFrom` now renders `prompt_tokens_details.cache_creation_tokens`
+    and the streaming/non-streaming cc legs pass `CacheWriteTokens` through,
+    so host usage records (which read that key) keep the cache-creation count
+    for cc-format clients.
+- `go.mod` bumped to `CLIProxyAPI/v8 v8.1.1`; the SDK packages now ride on
+  `github.com/MoeForge/moego` (added as an indirect dependency).
+- `tests/cpa_host_integration_harness.go.txt` ported to the v8 import paths
+  (it predated the CPA v8 SDK migration); `tests/cpa_host_integration.sh` now
+  documents `CLIProxyAPI v8` as the accepted `CPA_SOURCE`.
+
+## Unreleased — Tool-output image parts carried through (view_image support)
+
+- A Responses `function_call_output.output` array may now carry image
+  parts, the routine Codex `view_image` result shape. The plugin used to
+  reject the whole request with 400 "unsupported tool content part type
+  \"input_image\"; function_call_output carries text only" — and since
+  every replay of the thread carries the part again, a thread that had
+  viewed an image once was bricked. The host's own translators accept
+  these shapes, so the plugin now mirrors them:
+  - Responses→Chat Completions leg: text parts become cc `text` parts,
+    `input_image` / `image_url` parts become cc `image_url` parts (url
+    and detail preserved; a cc-style url/detail object field is read, a
+    data: URI passes through as the url), and a part that cannot be
+    represented falls back to its raw JSON as a text part — matching
+    the host's `chatToolOutputContentPart` + `chatToolOutputFallbackPart`.
+    A stringified structured payload (output is a JSON string holding a
+    part array) resolves before the image scan, like the host's
+    string-output handling.
+  - Responses→Claude Messages leg: text parts become text blocks and
+    image parts become image blocks with a url source, or a base64
+    source for data: URIs (media type defaulting to
+    application/octet-stream) — matching the host's Responses→Claude
+    converter.
+  - Text-only tool outputs keep the existing string-flattening path
+    byte-for-byte; the image kernels return nil there, so no existing
+    behavior changes.
+- Remaining known gap: the reverse direction (Chat Completions client →
+  Responses upstream, `responses/request.go` tool-message flattening)
+  still rejects image content parts; the host codex leg converts them to
+  `input_image` output parts. Not hit by the current client; to be fixed
+  on evidence.
+
+## Unreleased — Terminal tool-args guard reclassified as upstream fault (502, retryable)
+
+- The terminal tool-args guard ("tool call arguments were incomplete at
+  stream completion") fired when the upstream finished a stream whose
+  accumulated function-call arguments did not parse as JSON. The
+  `debug-tool-args-dump` evidence settled its attribution: the upstream
+  finished with `finish_reason="length"` while degenerating inside one
+  Grep call's `pattern` field (1,709 fragments, 48,060 bytes of repeated
+  characters, no id changes) — an upstream model/length-cut defect, not a
+  request or translation fault.
+- All three guard sites (Chat route passthrough and conversion legs,
+  Messages route) now classify the failure `ClassUpstream`/502/retryable
+  via `errclass.UpstreamFallback`, matching the host's own precedent for
+  upstream-bad-tool-args stream failures
+  (`helps.ApplyPatchUpstreamErrorMessage` → 502 in the host's
+  recoverable-failure path, which cools/rotates credentials and retries).
+  The guard message now carries the upstream finish/stop reason
+  (`(upstream finish_reason "length")`), and the 400 translation verdict —
+  which wrongly blamed the client and suppressed host retries — is gone.
+- The Chat passthrough observer now records the finish reason before the
+  terminal guard reads it, so the guard message and the dump both carry
+  `finish=...` on the passthrough site too (previously always empty).
+- Known gap, accepted for now: the Messages route's openai downstream
+  (`dispatchOpenAI`) emits chat chunks without accumulating tool_use
+  arguments, so the guard only fires on the claude-verbatim and
+  responses downstreams; the conversion path (where the production
+  evidence came from) is fully covered.
+- The `debug-tool-args-dump` TEMP DIAGNOSTIC switch stays available for
+  the remaining unresolved error surfaces.
+
+## Unreleased — Responses passthrough: host-standard pairing and orphan policy
+
+- The passthrough sanitizer's pairing now mirrors the host's own
+  normalization (translatorcommon.NormalizeResponsesToolCallOutputs +
+  SanitizeOrphanResponsesToolOutputsInputDoc) instead of ad-hoc dropping:
+  - An output claims the nearest preceding unclaimed call with the same
+    call_id; a custom_tool_call_output that claims nothing becomes a user
+    message ("Tool output from <name|tool>:\n<text>", non-text parts kept
+    as raw content parts, "(empty)" when blank) and a
+    function_call_output that claims nothing is rewritten the same way —
+    instead of being forwarded to a validator that requires pairing.
+  - A mapped custom_tool_call_output carries its content parts (e.g. a
+    view_image result) through as the raw output array rather than being
+    dropped; duplicate outputs pair sequentially (first claims the call,
+    the rest become orphan messages).
+
+## Unreleased — Responses passthrough: upstream input allowlist enforced
+
+- The native Responses passthrough leg no longer forwards input items the
+  upstream validator rejects with `unsupported_input_item` ("input items may
+  be messages, function calls, function call outputs and reasoning"):
+  - Codex freeform `custom_tool_call` / `custom_tool_call_output` pairs
+    (apply_patch and friends) are rewritten one-for-one into
+    `function_call` / `function_call_output`, freeform input wrapped into
+    `{"input":...}` arguments exactly as the Chat Completions leg wraps it;
+    namespace-qualified calls keep their `ns__name` identity; a call with no
+    output, an orphan output, or an output whose text cannot be flattened
+    (e.g. an image part) is dropped with its pair.
+  - `item_reference` and the remaining out-of-allowlist item types
+    (`web_search_call`, `computer_call`/`computer_call_output`,
+    `file_search_call`, …) are dropped, the host translator's unmapped-item
+    policy.
+  - Allowlist-native items (`message`, `function_call`,
+    `function_call_output`, `reasoning`) keep passing byte-exact, as do the
+    previously handled paired server tool_search calls.
+- The Chat Completions route ignores `item_reference` like the other
+  unmapped item types instead of failing the request locally.
+
+## Unreleased — Responses passthrough: Codex tool_search items sanitized
+
+- The native Responses leg now strips Codex client-executed `tool_search_call`
+  / `tool_search_output` history items: the upstream validator accepts a
+  persisted call only as `execution:"server"` paired with one output
+  ("tool_search_call must be a server call paired with one output"), while
+  Codex persists client-executed calls that poison the thread on every
+  replay. Client calls, lone calls, and outputs orphaned by the drops are
+  removed; paired server calls pass through; bodies without tool_search
+  items are returned byte-exact. The Chat Completions route ignores the same
+  item types instead of failing the request locally (the host translator's
+  unmapped-item policy, plus openai/codex#27423 and cc-switch#7560 as
+  public corroboration).
+
+## Unreleased — FR-011: upstream error snippets widened (user-directed)
+
+- `RedactedSnippet` no longer amputates upstream error messages at 80 chars.
+  The bound now matches the 4 KiB body cap used for redaction bounding, so
+  upstream self-describing tails survive: the list of missing
+  `tool_call_ids` in a tool-pairing rejection, and the violated constraint
+  after "tool_search_call must ...", each carry the only diagnostic in the
+  error. The secret-redaction pass (bearer/api-key/query-param, errclass
+  Redact) still runs first and its boundary is unchanged — oversize bodies
+  remain head-truncated to 4 KiB before snippet extraction. Reverses the
+  earlier deliberate keep-short decision; requested Nov 2026 to diagnose the
+  persistent tool_search_call 400s relayed to api.commandcode.ai.
+
 ## Unreleased — Stream pipeline optimization and zero-output guard
 
 - Aligns upstream stream headers with the native OpenAI-compat executor

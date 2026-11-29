@@ -55,6 +55,13 @@ func (authProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest)
 		Provider: ProviderID, ID: authID, FileName: req.FileName, Label: raw.Label, StorageJSON: req.RawJSON,
 		Attributes: map[string]string{"api_key": raw.APIKey},
 	}
+	// Surface the credential as oauth-kind to the host (classification reads
+	// this attribute first): the host's provider model-alias feature
+	// (oauth-model-alias, channel "commandcode") skips apikey-kind
+	// credentials entirely, which would silently disable configured model
+	// aliases. CommandCode credentials are API keys by shape only; alias
+	// behavior requires the oauth classification.
+	auth.Attributes["auth_kind"] = "oauth"
 	// The host derives a credential's email from Metadata["email"], and the
 	// management panel titles the auth entry with that email. Only the bare
 	// mailbox is surfaced: an absent email stays absent instead of becoming an
